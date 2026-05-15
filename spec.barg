@@ -1,0 +1,60 @@
+{
+  meta {
+    name: "forge"
+    summary: 'Build and deploy project artifacts'
+    help_enabled: true
+    completion_enabled: true
+    subcommand_required: true
+  }
+
+  def size: "(\d+)x(\d+)" -> "({1}, {2})"
+  def types = ["jpeg", "png"]
+  def quality: range 70..100
+
+  shape: int *str
+
+  command "build" {
+    meta {
+      summary: 'Compile project targets'
+    }
+
+    set switch "profile" => BUILD_PROFILE {
+      d/debug: "debug" "Compile without optimizations"
+      r/release: "release" "Compile with full optimizations"
+      p/profiling: "profiling" "Compile with debug symbols and light optimization"
+    }
+
+    let switch "target" "native" => BUILD_TARGET {
+      w/wasm: "wasm" "Build for WebAssembly"
+      l/linux: "linux" "Build Linux binaries"
+      m/macos: "macos" "Build macOS binaries"
+      n/native: "native" "Build for current machine"
+    }
+
+    let o/output :str "./dist" => BUILD_OUTPUT "Output directory"
+    let j/jobs :int "4" => BUILD_JOBS "Maximum parallel build jobs"
+  }
+
+  command "deploy" {
+    meta {
+      summary: 'Upload build artifacts'
+    }
+
+    set switch "provider" => DEPLOY_PROVIDER {
+      g/github: "github" "Deploy to GitHub Releases"
+      c/cloudflare: "cloudflare" "Deploy to Cloudflare Pages"
+      s/s3: "s3" "Upload artifacts to Amazon S3"
+    }
+
+    let switch "visibility" "private" => DEPLOY_VISIBILITY {
+      p/private: "private" "Restrict deployment visibility"
+      u/public: "public" "Make deployment publicly accessible"
+    }
+
+    set t/token :str => API_TOKEN "Deployment authentication token"
+    let m/message :str "" => DEPLOY_MESSAGE "Deployment description"
+  }
+
+  let v/verbose :flag => ENABLE_VERBOSE "Enable verbose logging"
+  let q/quiet :flag => ENABLE_QUIET "Suppress non-error output"
+}
