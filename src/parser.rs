@@ -29,7 +29,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub fn stage_clear(&self) -> () {
+    pub fn stage_clear(&self) {
         *self.token.borrow_mut() = None;
     }
 
@@ -42,33 +42,32 @@ impl<'a> Parser<'a> {
         if delim.is_some() {
             self.reader.borrow_mut().consume(1);
         }
+
         delim
     }
 
     pub fn peek_delim(&self) -> Option<char> {
-        let delim = *self.delim.borrow_mut();
-        delim
+        *self.delim.borrow_mut()
     }
 
-    pub fn stage_token<'r>(&self, max_size: usize) -> Result<&'a str, Box<dyn std::error::Error>> {
+    pub fn stage_token(&self, max_size: usize) -> Result<&'a str, Box<dyn std::error::Error>> {
         let tok = self.next_token(max_size)?;
         *self.token.borrow_mut() = Some(tok);
 
-        return Ok(tok);
+        Ok(tok)
     }
 
     pub fn get_char(&self) -> Result<char, Box<dyn Error>> {
         let mut reader = self.reader.borrow_mut();
-        loop {
-            let (buffer, _) = skip_whitespace(&mut reader)?;
+        let (buffer, _) = skip_whitespace(&mut reader)?;
 
-            let byte = buffer[0];
-            reader.consume(1);
-            return Ok(byte as char);
-        }
+        let byte = buffer[0];
+        reader.consume(1);
+
+        Ok(byte as char)
     }
 
-    pub fn next_token<'r>(&self, max_size: usize) -> Result<&'a str, Box<dyn std::error::Error>> {
+    pub fn next_token(&self, max_size: usize) -> Result<&'a str, Box<dyn std::error::Error>> {
         let buf = &mut [0u8; 512];
         let tok = self.next_token_ephemeral(buf, max_size)?;
         Ok(self.pool.push(tok))
@@ -82,9 +81,8 @@ impl<'a> Parser<'a> {
     where
         'a: 'r,
     {
-        let tok = self.token.borrow_mut().take();
-        if tok.is_some() {
-            return Ok(tok.unwrap());
+        if let Some(tok) = self.token.borrow_mut().take() {
+            return Ok(tok);
         }
         let mut reader = self.reader.borrow_mut();
         let mut buf_len = 0;
@@ -133,6 +131,7 @@ impl<'a> Parser<'a> {
 
     pub fn expect(&self, target: char) -> Result<(), Box<dyn Error>> {
         let char = self.get_char()?;
+
         if char == target {
             Ok(())
         } else {
@@ -146,6 +145,7 @@ impl<'a> Parser<'a> {
         }
         let mut reader = self.reader.borrow_mut();
         let (buffer, skipped) = skip_whitespace(&mut reader)?;
+
         if skipped > 0 {
             Ok(())
         } else {
@@ -155,23 +155,24 @@ impl<'a> Parser<'a> {
 
     pub fn expect_string(&self) -> Result<&'a str, Box<dyn Error>> {
         let quote = self.get_char()?;
-
         let mut reader = self.reader.borrow_mut();
-        return match quote {
+
+        match quote {
             '\'' => parse_lit(&mut reader, self.pool),
             '"' => parse_unesc(&mut reader, self.pool),
             _ => Err(format!("Expected quote for string value, found {}", quote).into()),
-        };
+        }
     }
 
     pub fn expect_bool(&self) -> Result<bool, Box<dyn Error>> {
         let buf = &mut [0u8; 8];
         let w = self.next_token_ephemeral(buf, 5)?;
-        return match w {
+
+        match w {
             "true" => Ok(true),
             "false" => Ok(false),
             _ => Err("Expected boolean".into()),
-        };
+        }
     }
 }
 
@@ -304,6 +305,9 @@ fn finalize_string<'a>(
     let s_from_buf = std::str::from_utf8(&buf[..len])?;
 
     if let Some(mut s) = hold {
+        if s.len() + s_from_buf.len() > u32::MAX as usize {
+            return Err("String size exceeds maximum u32 limit".into());
+        }
         s.push_str(s_from_buf);
         let result: &'a str = pool.add_spill(s);
         Ok(result)

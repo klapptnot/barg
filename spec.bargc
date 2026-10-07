@@ -1,0 +1,160 @@
+; [ Opcode (1B) ][ Reg (1B) ][ Reserved/Dead (2B) ][ Offset (4B) ][ Length (4B) ]
+
+; strings are sliced, there's no null delim, this example for instructions
+; forgeBuild and deploy project artifactsvverboseENABLE_VERBOSEEnable verbose logging
+; ----+---------------------------------++------+-------------+---------------------+
+; 0   1                                  2      3             4                     5
+; any-data too, but loads info for little endian bits (in nibles)
+; XX XX XX XX XX XX XX XX XX XX XX XX XX XX XX XX XX XX XX
+; ++ -- ++ -- -- -- -- -- -- -- ++ -- -- -- -- -- -- -- ++
+;  0    1                        2                       3
+; 0 may be the boolean for required, 1 the type, 2-3 a range ${2}..${3} values
+
+There are 9 registers
+r0 -> u64  underscore register, anything or address
+r1 -> char for short
+r2 -> str  for long
+r3 -> str  for label/var name (command name too in case of help, so ignore it)
+r4 -> str  for description (command description too, same as above)
+r5 -> bool for required/optional (or anything)
+r6 -> u64  for anything
+r7 -> u64  for range N.._
+r8 -> u64  for range _..N
+
+rip -> u64 instructions pointer
+
+; --- string pool layout indices ---
+; this is not correct data, but represents the flow, this is a big
+; contiguous byte string, for sake of better explanation, offset is replaced
+; by indexes, as example the index 01 would be offset 5, but I won't know what
+; offset is index 28 for the example, hence idx replaces offset for this spec
+; load reads from here with target, offset, size
+; idx 00: "forge" (len 5)          idx 01: "build" (len 5)         idx 02: "deploy" (len 6)
+; idx 03: "profile" (len 7)        idx 04: "d" (len 1)             idx 05: "debug" (len 5)
+; idx 06: "r" (len 1)              idx 07: "release" (len 7)       idx 08: "p" (len 1)
+; idx 09: "profiling" (len 9)      idx 10: "target" (len 6)        idx 11: "w" (len 1)
+; idx 12: "wasm" (len 4)           idx 13: "l" (len 1)             idx 14: "linux" (len 5)
+; idx 15: "m" (len 1)              idx 16: "macos" (len 5)         idx 17: "n" (len 1)
+; idx 18: "native" (len 6)         idx 19: "output" (len 6)        idx 20: "o" (len 1)
+; idx 21: "./dist" (len 6)         idx 22: "jobs" (len 4)          idx 23: "j" (len 1)
+; idx 24: "4" (len 1)              idx 25: "provider" (len 8)      idx 26: "g" (len 1)
+; idx 27: "github" (len 6)         idx 28: "c" (len 1)             idx 29: "cloudflare" (len 10)
+; idx 30: "s" (len 1)              idx 31: "s3" (len 2)            idx 32: "visibility" (len 10)
+; idx 33: "private" (len 7)        idx 34: "u" (len 1)             idx 35: "public" (len 6)
+; idx 36: "token" (len 5)          idx 37: "t" (len 1)             idx 38: "message" (len 7)
+; idx 39: "m" (len 1)              idx 40: "" (len 0)              idx 41: "verbose" (len 7)
+; idx 42: "v" (len 1)              idx 43: "quiet" (len 5)         idx 44: "q" (len 1)
+
+; --- any-data section maps (nibbles / le data bytes) ---
+; This is not correct data but you get the point, as every one
+; of these are any size, move reads from here with target, offset, size
+; data_offset 0:  00 01 00 00 -> optional (0), type: int (1)
+; data_offset 4:  00 02 00 00 -> optional (0), type: str (2)
+; data_offset 8:  01 02 00 00 -> required (1), type: str (2)
+; data_offset 12: 00 00 46 64 -> range configuration (70..100)
+
+; take in account, opcodes and data are 12 bytes, so address to jump to takes all 8 bytes
+; from the end, effectively this <opcode 1b><reg 1b><dead 2b><address 8b>
+; never instruction + single param, always 0, 2, or 3
+; No `jump` modifies or uses reg, which is r0 since it is 0: r0, 0xNNN
+; All flag set address of value to reg (which is normally r0), hence it is u64
+; Inside flag, the `--flag -- '--flag'` are handled, if nothing is there, None
+; link throws if None
+; Every 0 param is just r0, 0, 0
+
+; Same as flag writes to r0, type reads from r0, and writes to r0; the reg passed is used
+; to read expected type, throws just like throw for mismatched type
+
+; link, throw, and type may throw
+
+; As values in command line are strings by nature, strings use less instructions
+; as they lack type, and by that they just pass through as they are, link does that
+
+; load main tool identity metadata
+; as it was already parsed, it is known if help flag is going to exist
+load       r1, 46, 1          ; r1 = "h"
+load       r2, 45, 4          ; r2 = "help"
+flag       r0, 0xNNN          ; jump to address 0xNNN if flag not found
+...block
+
+load       r3, 1, 5           ; r3 = "build"
+ncmd       r0, 0xNNN          ; skip to block end if missing
+; block start
+; ...more checks for nested commands if there was one
+; set switch "profile" => BUILD_PROFILE
+jump       r0, 0xNNN          ; jump straight to switch last item
+
+; first item
+load       r1, 8, 1           ; r1 = "p"
+load       r2, 9, 9           ; r2 = "profiling"
+flag       r0, 0xNNN          ; on fail, jump to switch error (since required, otherwise to end)
+; ignore the fact that this does the same as above, as I did not even implement
+; source to bytecode since there's no bytecode defined like "good enough", I will
+; write it as if no optimization ever happened, this line is like worth nothing
+; but it will happen because of requiring the value to be there for its use
+; but if no long form existed, this would be here and not repeated as above will not
+load       r2, 9, 9           ; r2 = "profiling", same value in pool == same address
+jump       r0, 0xNNN          ; jump to switch result
+
+; second item
+load       r1, 6, 1           ; r1 = "r"
+load       r2, 7, 7           ; r2 = "release"
+flag       r0, 0xNNN          ; on fail, jump to first item
+load       r2, 7, 7           ; r2 = "release"
+jump       r0, 0xNNN          ; jump to switch result
+
+; last item
+load       r1, 4, 1           ; r1 = "d"
+load       r2, 5, 5           ; r2 = "debug"
+flag       r0, 0xNNN          ; on fail, jump to second item
+load       r2, 5, 5           ; r2 = "debug"
+jump       r0, 0xNNN          ; jump to switch result
+
+; switch error (only because it is required, otherwise not added)
+load       r3, 50, 13         ; r3 = "BUILD_PROFILE"
+move       r0, 0x000          ; enum number for reason "missing required"
+throw
+
+; switch result
+load       r3, 50, 13         ; r3 = "BUILD_PROFILE"
+link       r2, r3             ; link Map<name, value> where name: r3, value: r2
+
+; switch end
+; ...skipped target switch for brief sake
+; let o/output :str "./dist" => BUILD_OUTPUT
+load       r1, 20, 1          ; r1 = "o"
+load       r2, 19, 5          ; r2 = "output"
+load       r3, 64, 12         ; r3 = "BUILD_OUTPUT"
+flag       r0, 0xNNN          ; jump to load default (error path if required)
+jump       r0, 0xNNN          ; skip default
+; load default (if this was required, this would be error path)
+load       r0, 21, 6          ; r0 = "output"
+; link val, name
+link       r0, r3             ; store value to name (or die accordingly)
+
+; let j/jobs :int "4" => BUILD_JOBS
+load       r1, 23, 1          ; r1 = "j"
+load       r2, 22, 4          ; r2 = "jobs"
+load       r3, 65, 11         ; r3 = "BUILD_JOBS"
+flag       r0, 0xNNN          ; jump to load default
+move       r6, 24, 4          ; r6 = <integer enum value>
+type       r6, 0xNNN          ; throw type mismatch or jump to link
+; load default
+move       r0, 21, 6          ; r0 = "output"
+; link val, name
+link       r0, r3             ; store value to name (or die accordingly)
+
+jump       r0, 0xNNN          ; skip other commands and non-cascade flags from parent (root)
+; ...block end
+; same block below, but for other commands
+
+; check flags from root
+; let v/verbose :flag => ENABLE_VERBOSE
+load       r1, 42, 1          ; r1 = "v"
+load       r2, 41, 7          ; r2 = "verbose"
+flag       r0, 0xNNN          ; jump to address 0xNNN if flag not found
+; was supposed to store a map liek Map<name, value>
+; but forgot to add names to string pool example, so indexes are nonsense
+store      r0, 54, 14         ; store value to name (or die accordingly)
+
+; let q/quiet :flag => ENABLE_QUIET (skipped as the one above is the same basically)

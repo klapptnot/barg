@@ -9,8 +9,7 @@ pub struct StringPool {
 
 impl StringPool {
     pub fn new(chunk_size: usize) -> Self {
-        let mut c = Vec::new();
-        c.push(String::with_capacity(chunk_size));
+        let c = vec![String::with_capacity(chunk_size)];
         Self {
             chunks: RefCell::new(c),
             spills: Vec::new().into(),
@@ -61,6 +60,7 @@ impl StringPool {
         let mut spills = self.spills.borrow_mut();
         spills.push(spill);
         let last = spills.last().unwrap();
-        return unsafe { &*(last.as_str() as *const str) };
+
+        unsafe { &*(last.as_str() as *const str) }
     }
 }

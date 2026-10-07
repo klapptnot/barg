@@ -94,27 +94,24 @@ impl<'a> Command<'a> {
         }
     }
 
-    pub fn parse<'r>(mut self, parser: &'a Parser) -> Result<Self, Box<dyn Error>> {
+    pub fn parse(mut self, parser: &'a Parser) -> Result<Self, Box<dyn Error>> {
         let _ = parser.expect('{');
 
         loop {
             let word = parser.next_token(128)?;
 
-            let d = parser.peek_delim().expect(PARSER_EXPECT);
-            match d {
-                '}' => break,
-                _ => (),
+            let delim = parser.peek_delim().expect(PARSER_EXPECT);
+            if delim == '}' {
+                parser.take_delim();
+                break;
             }
-
-            //= A block, no whitespace needed
-            //= all other has to be whitespace separated
 
             match word {
                 "command" => {
                     parser.expect_whitespace()?;
                     let name = parser.expect_string()?;
                     let sub = Command::new(Some(name)).parse(parser)?;
-                    if self.commands.get(name).is_some() {
+                    if self.commands.contains_key(name) {
                         return Err(format!("Duplicated command: {name}").into());
                     }
                     self.commands.insert(name, sub);
@@ -138,7 +135,7 @@ impl<'a> Command<'a> {
                     parser.expect_whitespace()?;
                     let (name, ntype) = parse_type(parser)?;
 
-                    if self.types.get(name).is_some() {
+                    if self.types.contains_key(name) {
                         return Err(format!("Duplicated type: {}", name).into());
                     }
 
@@ -155,7 +152,7 @@ impl<'a> Command<'a> {
                         let switch = SwitchGroup::new(is_req).parse(parser)?;
                         let label = switch.label.unwrap();
 
-                        if self.switch.get(label).is_some() {
+                        if self.switch.contains_key(label) {
                             return Err(format!("Duplicated parameter: {label}").into());
                         }
                         self.switch.insert(label, switch);
@@ -165,7 +162,7 @@ impl<'a> Command<'a> {
                     let param = Parameter::new(is_req).parse(parser)?;
                     let label = param.label.unwrap();
 
-                    if self.options.get(label).is_some() {
+                    if self.options.contains_key(label) {
                         return Err(format!("Duplicated parameter: {label}").into());
                     }
 
@@ -193,7 +190,7 @@ impl<'a> Metablock<'a> {
         }
     }
 
-    pub fn parse<'r>(&mut self, parser: &'a Parser) -> Result<Option<&'a str>, Box<dyn Error>> {
+    pub fn parse(&mut self, parser: &'a Parser) -> Result<Option<&'a str>, Box<dyn Error>> {
         let mut name_val: Option<&str> = None;
         let _ = parser.expect('{');
 
@@ -289,7 +286,7 @@ impl ParamShape {
         }
     }
 
-    pub fn parse<'a>(&mut self, parser: &'a Parser) -> Result<(), Box<dyn Error>> {
+    pub fn parse(&mut self, parser: &Parser) -> Result<(), Box<dyn Error>> {
         let mut fixed_args = Vec::new();
 
         loop {
@@ -298,7 +295,7 @@ impl ParamShape {
 
             if delim == '*' {
                 let word = parser.next_token(16)?;
-                let kind = map_value_type(&word)?;
+                let kind = map_value_type(word)?;
                 self.variaditic = kind;
 
                 if !fixed_args.is_empty() {

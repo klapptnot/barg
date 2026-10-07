@@ -20,14 +20,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let reader = BufReader::new(input_fd);
     let pool = StringPool::new(1 * 1024);
-    let mut parser = Parser::new(reader, &pool);
+    let parser = Parser::new(reader, &pool);
 
-    let command = Command::new(None).parse(&mut parser)?;
+    let command = Command::new(None).parse(&parser)?;
 
-    println!("{command:#?}\n\n{pool:?}");
+    println!("{command:?}\n\n{pool:?}");
 
     // let user_argv = if args.len() > 2 { &args[2..] } else { &[] };
-    // recurse type, need to be nested for tables in supporte langs
     // let var_hm = command.hydrate(user_argv)?;
 
     // let mut stdout = io::stdout();
