@@ -38,19 +38,21 @@
 - [x] Switch-chain encoding (fallthrough-to-next-branch, error at chain end)
 - [x] Default-value path encoding for optional args
 
-## 4. VM (bytecode interpreter)
-- [ ] Define VM struct: registers (r0–r8), rip, string pool ref, any-data section ref
-- [ ] Implement instruction decode
-- [ ] Implement `load` (string pool → register)
-- [ ] Implement `move` (any-data → register)
-- [ ] Implement `flag` (existence check + conditional jump)
-- [ ] Implement `jump` / `ncmd` (unconditional / command-presence jump)
-- [ ] Implement `type` (type check any-data value, throw or jump)
-- [ ] Implement `link` (write to output Map<name, value>)
-- [ ] Implement `store` (flag-only variant of link)
-- [ ] Implement `throw` (halt + error with reason enum)
-- [ ] Wire up rip advancement + jump target resolution
-- [ ] Smoke test: hand-write a tiny bytecode program, run it, check output map
+## 4. VM (bytecode interpreter) ✅
+- [x] Define VM struct: registers (r0–r8), rip, string pool ref, any-data section ref
+- [x] Implement instruction decode
+- [x] Implement `load` (string pool → register)
+- [x] Implement `move` (any-data → register)
+- [x] Implement `flag` (existence check + conditional jump)
+- [x] Implement `jump` / `ncmd` (unconditional / command-presence jump)
+- [x] Implement `type` (type check any-data value, throw or jump)
+- [x] Implement `link` (write to output Map<name, value>)
+- [x] Implement `store` (flag-only variant of link)
+- [x] Implement `throw` (halt + error with reason enum)
+- [x] Wire up rip advancement + jump target resolution
+- [x] Smoke test: hand-write a tiny bytecode program, run it, check output map
+
+Run the smoke test with `cargo run --example tiny` (see `examples/tiny.rs`).
 
 ## 5. AST → instructions (compiler)
 - [ ] Walk parsed schema AST top-down (meta → root args → subcommands)
