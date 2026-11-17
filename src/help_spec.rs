@@ -39,6 +39,17 @@ pub struct OptionSpec {
     pub required: bool,
     pub default: Option<String>,
     pub desc: Option<String>,
+    /// How values for this option should be completed. `None` means the
+    /// engine returns nothing when a value is expected (the fixed `barg.sh`
+    /// behavior); future schema features can add new variants here.
+    pub value_completion: ValueCompletion,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ValueCompletion {
+    #[default]
+    None,
+    Values(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +96,7 @@ impl HelpSpec {
                 required: param.required,
                 default: param.def.map(str::to_string),
                 desc: param.desc.map(str::to_string),
+                value_completion: ValueCompletion::None,
             })
             .collect();
         options.sort_by_cached_key(option_sort_key);
@@ -166,6 +178,7 @@ impl HelpSpec {
             encoder.bool(option.required);
             encoder.opt_string(option.default.as_deref());
             encoder.opt_string(option.desc.as_deref());
+            encoder.value_completion(&option.value_completion);
         }
 
         encoder.u32(self.switches.len() as u32);
@@ -210,6 +223,7 @@ impl HelpSpec {
                 required: decoder.bool()?,
                 default: decoder.opt_string()?,
                 desc: decoder.opt_string()?,
+                value_completion: decoder.value_completion()?,
             });
         }
 
@@ -267,6 +281,7 @@ pub enum HelpSpecError {
     InvalidUtf8,
     InvalidBool(u8),
     InvalidChar(u32),
+    InvalidValueCompletion(u8),
     TrailingBytes,
 }
 
@@ -277,6 +292,9 @@ impl fmt::Display for HelpSpecError {
             HelpSpecError::InvalidUtf8 => write!(f, "invalid UTF-8 in help spec"),
             HelpSpecError::InvalidBool(value) => write!(f, "invalid boolean tag {value}"),
             HelpSpecError::InvalidChar(value) => write!(f, "invalid char code {value}"),
+            HelpSpecError::InvalidValueCompletion(value) => {
+                write!(f, "invalid value completion tag {value}")
+            }
             HelpSpecError::TrailingBytes => write!(f, "trailing bytes after help spec"),
         }
     }
@@ -335,6 +353,19 @@ impl Encoder {
                 self.u32(value as u32);
             }
             None => self.u8(0),
+        }
+    }
+
+    fn value_completion(&mut self, value: &ValueCompletion) {
+        match value {
+            ValueCompletion::None => self.u8(0),
+            ValueCompletion::Values(values) => {
+                self.u8(1);
+                self.u32(values.len() as u32);
+                for value in values {
+                    self.string(value);
+                }
+            }
         }
     }
 }
@@ -409,6 +440,21 @@ impl<'a> Decoder<'a> {
                     .ok_or(HelpSpecError::InvalidChar(value))
             }
             other => Err(HelpSpecError::InvalidBool(other)),
+        }
+    }
+
+    fn value_completion(&mut self) -> Result<ValueCompletion, HelpSpecError> {
+        match self.u8()? {
+            0 => Ok(ValueCompletion::None),
+            1 => {
+                let count = self.u32()? as usize;
+                let mut values = Vec::with_capacity(count);
+                for _ in 0..count {
+                    values.push(self.string()?);
+                }
+                Ok(ValueCompletion::Values(values))
+            }
+            other => Err(HelpSpecError::InvalidValueCompletion(other)),
         }
     }
 }

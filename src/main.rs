@@ -1,4 +1,5 @@
 use barg::command::Command;
+use barg::completion::{complete, to_nu_json, to_tsv};
 use barg::help::{HelpConfig, missing_subcommand_error, render_help};
 use barg::help_spec::HelpSpec;
 use barg::parser::Parser;
@@ -40,6 +41,21 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     // The help renderer only needs the flat `HelpSpec`, not the AST. A compiled
     // artifact would decode this from its help section instead.
     let help_spec = HelpSpec::from_command(&command);
+
+    // Completion modes: `barg <spec> @tsvcomp <prog> <args...>`.
+    if args.len() >= 3 && (args[2] == "@tsvcomp" || args[2] == "@nucomp") {
+        let mode = args[2].as_str();
+        let completion_args = if args.len() > 4 { &args[4..] } else { &[] };
+        let completions = complete(&help_spec, completion_args);
+
+        match mode {
+            "@tsvcomp" => print!("{}", to_tsv(&completions)),
+            "@nucomp" => print!("{}", to_nu_json(&completions)),
+            _ => unreachable!(),
+        }
+
+        return Ok(ExitCode::SUCCESS);
+    }
 
     let user_args = &args[2..];
     let config = HelpConfig {
