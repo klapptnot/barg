@@ -29,6 +29,8 @@ pub struct Metablock<'a> {
     pub completion_enabled: bool,
     /// Whether this command requires a subcommand to be valid.
     pub subcommand_required: bool,
+    /// Optional footer shown after the options (examples, notes, ...).
+    pub epilog: Option<&'a str>,
 }
 
 #[derive(Debug, Default)]
@@ -61,8 +63,10 @@ pub struct SwitchArg<'a> {
 
 #[derive(Debug)]
 pub struct ParamShape {
-    fixed: Option<Vec<ValueType>>,
-    variaditic: ValueType,
+    pub fixed: Option<Vec<ValueType>>,
+    pub variaditic: ValueType,
+    /// Whether a `shape:` declaration was actually present.
+    pub declared: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -72,6 +76,18 @@ pub enum ValueType {
     Path,
     Pid,
     Flag,
+}
+
+impl ValueType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ValueType::Str => "str",
+            ValueType::Int => "int",
+            ValueType::Path => "path",
+            ValueType::Pid => "pid",
+            ValueType::Flag => "flag",
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -187,6 +203,7 @@ impl<'a> Metablock<'a> {
             show_defaults: false,
             completion_enabled: true,
             subcommand_required: false,
+            epilog: None,
         }
     }
 
@@ -226,6 +243,9 @@ impl<'a> Metablock<'a> {
                 }
                 "subcommand_required" => {
                     self.subcommand_required = parser.expect_bool()?;
+                }
+                "epilog" | "examples" => {
+                    self.epilog = Some(parser.expect_string()?);
                 }
                 _ => {
                     return Err(format!("Unknown meta key: {}", key).into());
@@ -283,10 +303,12 @@ impl ParamShape {
         Self {
             fixed: None,
             variaditic: ValueType::Str,
+            declared: false,
         }
     }
 
     pub fn parse(&mut self, parser: &Parser) -> Result<(), Box<dyn Error>> {
+        self.declared = true;
         let mut fixed_args = Vec::new();
 
         loop {

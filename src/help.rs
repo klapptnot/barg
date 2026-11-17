@@ -1,0 +1,673 @@
+//! Help and error rendering, matching the appearance of `barg.sh`.
+//!
+//! Rendering operates on [`HelpSpec`], not on the compile-time `Command` AST,
+//! so the same renderer works for a parsed spec and for a compiled artifact
+//! that carries an encoded `HelpSpec`.
+//!
+//! The layout mirrors `barg::gen_help_message` and `barg::exit_msg`:
+//!
+//! ```text
+//! forge: Build and deploy project artifacts
+//!
+//! Usage:
+//!  forge COMMAND [OPTIONS] ...
+//!
+//! Available subcommands:
+//!   build            Compile project targets
+//!
+//! Options:
+//!   -v, --verbose                 flag Enable verbose logging
+//!   -h, --help                    flag Show this help message and exit
+//! ```
+
+use std::borrow::Cow;
+use std::error::Error;
+use std::fmt;
+
+use crate::help_spec::{HelpSpec, OptionSpec, SwitchArgSpec, SwitchSpec};
+
+/// ANSI palette used by `barg.sh`.
+///
+/// The `BARG_COLOR_PALETTE` environment variable overrides the six theme
+/// colors with a colon-separated list of SGR codes:
+/// `acc:cmd:req:err:str:any` (for example `38;5;50:38;5;230:38;5;203:38;5;9:38;5;2:38;5;3`).
+#[derive(Debug, Clone)]
+pub struct Palette {
+    pub acc: Cow<'static, str>,
+    pub cmd: Cow<'static, str>,
+    pub req: Cow<'static, str>,
+    pub err: Cow<'static, str>,
+    pub str_: Cow<'static, str>,
+    pub any: Cow<'static, str>,
+    pub reset: Cow<'static, str>,
+    pub bold: Cow<'static, str>,
+}
+
+impl Palette {
+    pub const ANSI: Self = Self {
+        acc: Cow::Borrowed("\x1b[38;5;217m"),
+        cmd: Cow::Borrowed("\x1b[38;5;230m"),
+        req: Cow::Borrowed("\x1b[38;5;204m"),
+        err: Cow::Borrowed("\x1b[38;5;197m"),
+        str_: Cow::Borrowed("\x1b[38;5;2m"),
+        any: Cow::Borrowed("\x1b[38;5;3m"),
+        reset: Cow::Borrowed("\x1b[0m"),
+        bold: Cow::Borrowed("\x1b[1m"),
+    };
+
+    pub const PLAIN: Self = Self {
+        acc: Cow::Borrowed(""),
+        cmd: Cow::Borrowed(""),
+        req: Cow::Borrowed(""),
+        err: Cow::Borrowed(""),
+        str_: Cow::Borrowed(""),
+        any: Cow::Borrowed(""),
+        reset: Cow::Borrowed(""),
+        bold: Cow::Borrowed(""),
+    };
+
+    /// Resolve the palette, honoring `BARG_COLOR_PALETTE` when colors are on.
+    pub fn from_env(color: bool) -> Self {
+        if !color {
+            return Self::PLAIN;
+        }
+
+        match std::env::var("BARG_COLOR_PALETTE") {
+            Ok(spec) if !spec.is_empty() => Self::from_spec(&spec),
+            _ => Self::ANSI,
+        }
+    }
+
+    /// Build a palette from a colon-separated list of SGR codes.
+    ///
+    /// Missing or empty entries fall back to the reset code, matching
+    /// `barg.sh`'s `${palette[i]:-0}` behavior.
+    pub fn from_spec(spec: &str) -> Self {
+        let mut palette = Self::ANSI;
+        let codes: Vec<&str> = spec.split(':').collect();
+
+        let code = |index: usize| -> Cow<'static, str> {
+            match codes.get(index) {
+                Some(value) if !value.is_empty() => Cow::Owned(format!("\x1b[{value}m")),
+                _ => Cow::Borrowed("\x1b[0m"),
+            }
+        };
+
+        palette.acc = code(0);
+        palette.cmd = code(1);
+        palette.req = code(2);
+        palette.err = code(3);
+        palette.str_ = code(4);
+        palette.any = code(5);
+
+        palette
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HelpConfig {
+    /// Program name shown in the header and usage line (argv[0] equivalent).
+    pub program: String,
+    /// Emit ANSI colors.
+    pub color: bool,
+}
+
+impl HelpConfig {
+    pub fn new(program: impl Into<String>) -> Self {
+        Self {
+            program: program.into(),
+            color: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelpError {
+    UnknownCommand(String),
+}
+
+impl fmt::Display for HelpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HelpError::UnknownCommand(name) => write!(f, "unknown command: {name}"),
+        }
+    }
+}
+
+impl Error for HelpError {}
+
+enum Entry<'a> {
+    Option(&'a OptionSpec),
+    Switch(&'a SwitchSpec),
+}
+
+impl Entry<'_> {
+    fn sort_key(&self) -> String {
+        match self {
+            Entry::Option(option) => option
+                .long
+                .clone()
+                .or_else(|| option.short.map(|c| c.to_string()))
+                .unwrap_or_default(),
+            Entry::Switch(switch) => switch
+                .name
+                .clone()
+                .or_else(|| switch.label.clone())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// Render the help message for `root`, optionally descending into `path`
+/// (a chain of subcommand names).
+pub fn render_help(
+    root: &HelpSpec,
+    path: &[&str],
+    config: &HelpConfig,
+) -> Result<String, HelpError> {
+    let mut spec = root;
+    for segment in path {
+        spec = spec
+            .subcommands
+            .iter()
+            .find(|subcommand| subcommand.name == *segment)
+            .map(|subcommand| &subcommand.help)
+            .ok_or_else(|| HelpError::UnknownCommand((*segment).to_string()))?;
+    }
+
+    let palette = Palette::from_env(config.color);
+    let mut out = String::new();
+
+    let show_defaults = spec.show_defaults || root.show_defaults;
+
+    // Options.
+    let mut entries: Vec<Entry<'_>> = Vec::new();
+    entries.extend(spec.options.iter().map(Entry::Option));
+    entries.extend(spec.switches.iter().map(Entry::Switch));
+
+    // Root options/switches are global, so they also apply to subcommands.
+    if !path.is_empty() {
+        for option in &root.options {
+            if !spec
+                .options
+                .iter()
+                .any(|local| local.long == option.long && local.short == option.short)
+            {
+                entries.push(Entry::Option(option));
+            }
+        }
+
+        for switch in &root.switches {
+            if !spec
+                .switches
+                .iter()
+                .any(|local| local.name == switch.name && local.label == switch.label)
+            {
+                entries.push(Entry::Switch(switch));
+            }
+        }
+    }
+
+    entries.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+    let has_options = !entries.is_empty() || spec.help_enabled;
+
+    // Header.
+    if path.is_empty() {
+        if let Some(summary) = &spec.summary {
+            out.push_str(&format!(
+                "{}{}{}{}: {}\n\n",
+                palette.bold, palette.acc, config.program, palette.reset, summary
+            ));
+        }
+    } else {
+        let subcommand = path.join(" ");
+        match &spec.summary {
+            Some(summary) => out.push_str(&format!(
+                "{}{}{}{} {}: {}\n\n",
+                palette.bold, palette.acc, config.program, palette.reset, subcommand, summary
+            )),
+            None => out.push_str(&format!(
+                "{}{}{}{} {}\n\n",
+                palette.bold, palette.acc, config.program, palette.reset, subcommand
+            )),
+        }
+    }
+
+    // Usage.
+    let subcommand_str = if root.subcommands.is_empty() {
+        String::new()
+    } else if !path.is_empty() {
+        format!(" {}", path.join(" "))
+    } else if root.subcommand_required {
+        " COMMAND".to_string()
+    } else {
+        " [COMMAND]".to_string()
+    };
+
+    let options_str = if has_options { " [OPTIONS]" } else { "" };
+    let spare = if spec.shape_declared { " ..." } else { "" };
+
+    out.push_str(&format!(
+        "{}Usage{}:\n {}{}{}{}{}{}\n\n",
+        palette.acc,
+        palette.reset,
+        palette.cmd,
+        config.program.to_lowercase(),
+        palette.reset,
+        subcommand_str,
+        options_str,
+        spare
+    ));
+
+    // Subcommands.
+    if path.is_empty() && !spec.subcommands.is_empty() {
+        out.push_str(&format!(
+            "{}Available subcommands{}:\n",
+            palette.acc, palette.reset
+        ));
+
+        for subcommand in &spec.subcommands {
+            let desc = subcommand.help.summary.as_deref().unwrap_or("");
+            out.push_str(&format!("  {:<16} {}\n", subcommand.name, desc));
+        }
+
+        out.push('\n');
+    }
+
+    if has_options {
+        out.push_str(&format!("{}Options{}:\n", palette.acc, palette.reset));
+        for entry in entries {
+            match entry {
+                Entry::Option(option) => render_option(&mut out, option, &palette, show_defaults),
+                Entry::Switch(switch) => {
+                    for arg in &switch.args {
+                        render_switch_arg(&mut out, switch, arg, &palette);
+                    }
+                }
+            }
+        }
+    }
+
+    // The help flag is always available.
+    render_line(
+        &mut out,
+        "  -h, --help",
+        "flag",
+        "Show this help message and exit",
+        false,
+        &palette,
+    );
+
+    // Footer.
+    if path.is_empty() {
+        if let Some(epilog) = &spec.epilog {
+            out.push('\n');
+            out.push_str(&colorize(epilog, &palette));
+            out.push('\n');
+        }
+    }
+
+    Ok(out)
+}
+
+/// Render the `Missing subcommand` error in the same style as `barg.sh`.
+pub fn missing_subcommand_error(root: &HelpSpec, config: &HelpConfig) -> String {
+    let palette = Palette::from_env(config.color);
+
+    let mut lines = String::new();
+    for (index, subcommand) in root.subcommands.iter().enumerate() {
+        if index > 0 {
+            lines.push('\n');
+        }
+        let desc = subcommand.help.summary.as_deref().unwrap_or("");
+        lines.push_str(&format!(
+            "  - {}{:<16}{} {}",
+            palette.acc, subcommand.name, palette.reset, desc
+        ));
+    }
+
+    format!(
+        "{}ERROR: {} -> Missing subcommand...{} A subcommand is required, one of:\n{}",
+        palette.err, config.program, palette.reset, lines
+    )
+}
+
+/// Expand `{acc}`, `{cmd}`, `{req}`, `{err}`, `{str}`, `{any}`, and `{r}`
+/// placeholders using `palette`. Unknown placeholders are left untouched,
+/// matching `barg::colorize`.
+///
+/// A `{` preceded by `\` is treated as a literal `{` (the backslash is
+/// consumed). No other escaping is handled.
+pub fn colorize(text: &str, palette: &Palette) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+
+    while let Some(start) = rest.find('{') {
+        // `\{` escapes the brace: emit a literal `{` and keep scanning.
+        if start > 0 && rest.as_bytes()[start - 1] == b'\\' {
+            out.push_str(&rest[..start - 1]);
+            out.push('{');
+            rest = &rest[start + 1..];
+            continue;
+        }
+
+        out.push_str(&rest[..start]);
+
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('}') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+
+        let key = &after[..end];
+        let replacement = match key {
+            "r" => Some(palette.reset.as_ref()),
+            "acc" => Some(palette.acc.as_ref()),
+            "cmd" => Some(palette.cmd.as_ref()),
+            "req" => Some(palette.req.as_ref()),
+            "err" => Some(palette.err.as_ref()),
+            "str" => Some(palette.str_.as_ref()),
+            "any" => Some(palette.any.as_ref()),
+            _ => None,
+        };
+
+        match replacement {
+            Some(color) => out.push_str(color),
+            None => {
+                out.push('{');
+                out.push_str(key);
+                out.push('}');
+            }
+        }
+
+        rest = &after[end + 1..];
+    }
+
+    out.push_str(rest);
+    out
+}
+
+fn render_option(out: &mut String, option: &OptionSpec, palette: &Palette, show_defaults: bool) {
+    let optstr = option_string(option.short, option.long.as_deref());
+    let type_name = option.type_name.as_str();
+
+    let stype = if type_name == "flag" {
+        type_name.to_string()
+    } else if option.required {
+        format!("<{type_name}>")
+    } else {
+        type_name.to_string()
+    };
+
+    let mut desc = option.desc.clone().unwrap_or_default();
+
+    if show_defaults {
+        if let Some(default) = &option.default {
+            if !default.is_empty() {
+                let default_str = if type_name == "str" {
+                    let truncated = if default.chars().count() > 45 {
+                        let mut value: String = default.chars().take(44).collect();
+                        value.push('…');
+                        value
+                    } else {
+                        default.clone()
+                    };
+                    format!("{}\"{}\"", palette.str_, truncated)
+                } else {
+                    format!("{}{}", palette.any, default)
+                };
+
+                desc.push_str(&format!(
+                    " ({}def{}: {}{})",
+                    palette.acc, palette.reset, default_str, palette.reset
+                ));
+            }
+        }
+    }
+
+    render_line(out, &optstr, &stype, &desc, option.required, palette);
+}
+
+fn render_switch_arg(
+    out: &mut String,
+    switch: &SwitchSpec,
+    arg: &SwitchArgSpec,
+    palette: &Palette,
+) {
+    let optstr = option_string(arg.short, arg.long.as_deref());
+    let name = switch
+        .name
+        .as_deref()
+        .or(switch.label.as_deref())
+        .unwrap_or("switch");
+    let stype = format!("*{name}");
+    let desc = arg.desc.as_deref().unwrap_or("");
+
+    render_line(out, &optstr, &stype, desc, false, palette);
+}
+
+fn option_string(short: Option<char>, long: Option<&str>) -> String {
+    match (short, long) {
+        (Some(short), Some(long)) => format!("  -{short}, --{long}"),
+        (Some(short), None) => format!("  -{short}"),
+        (None, Some(long)) => format!("    --{long}"),
+        (None, None) => "  ".to_string(),
+    }
+}
+
+fn render_line(
+    out: &mut String,
+    optstr: &str,
+    stype: &str,
+    desc: &str,
+    required: bool,
+    palette: &Palette,
+) {
+    let required_color: &str = if required { palette.req.as_ref() } else { "" };
+
+    out.push_str(&format!(
+        "{}{:<24}{} {}{:>11}{} {}{}\n",
+        required_color,
+        optstr,
+        palette.reset,
+        palette.acc,
+        stype,
+        palette.reset,
+        desc,
+        palette.reset
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::Command;
+    use crate::parser::Parser;
+    use crate::types::StringPool;
+    use std::io::{BufReader, Cursor, Read};
+
+    fn with_parsed<R>(spec: &str, f: impl FnOnce(&Command<'_>) -> R) -> R {
+        let pool = StringPool::new(1024);
+        let reader =
+            BufReader::new(Box::new(Cursor::new(spec.as_bytes().to_vec())) as Box<dyn Read>);
+        let parser = Parser::new(reader, &pool);
+        let command = Command::new(None).parse(&parser).unwrap();
+        f(&command)
+    }
+
+    fn config(program: &str) -> HelpConfig {
+        HelpConfig {
+            program: program.to_string(),
+            color: false,
+        }
+    }
+
+    #[test]
+    fn palette_from_spec() {
+        let palette = Palette::from_spec("1:2:3:4:5:6");
+        assert_eq!(palette.acc.as_ref(), "\x1b[1m");
+        assert_eq!(palette.cmd.as_ref(), "\x1b[2m");
+        assert_eq!(palette.req.as_ref(), "\x1b[3m");
+        assert_eq!(palette.err.as_ref(), "\x1b[4m");
+        assert_eq!(palette.str_.as_ref(), "\x1b[5m");
+        assert_eq!(palette.any.as_ref(), "\x1b[6m");
+        assert_eq!(palette.reset.as_ref(), "\x1b[0m");
+        assert_eq!(palette.bold.as_ref(), "\x1b[1m");
+    }
+
+    #[test]
+    fn palette_missing_entries_reset() {
+        let palette = Palette::from_spec("38;5;50");
+        assert_eq!(palette.acc.as_ref(), "\x1b[38;5;50m");
+        assert_eq!(palette.cmd.as_ref(), "\x1b[0m");
+        assert_eq!(palette.any.as_ref(), "\x1b[0m");
+    }
+
+    #[test]
+    fn colorizes_epilog_placeholders() {
+        let palette = Palette::from_spec("1:2:3:4:5:6");
+        assert_eq!(
+            colorize("{acc}Examples{r}: {cmd}forge{r} {unknown}", &palette),
+            "\x1b[1mExamples\x1b[0m: \x1b[2mforge\x1b[0m {unknown}"
+        );
+    }
+
+    #[test]
+    fn colorize_plain_strips_placeholders() {
+        assert_eq!(colorize("{acc}Examples{r}", &Palette::PLAIN), "Examples");
+    }
+
+    #[test]
+    fn colorize_escaped_brace() {
+        let palette = Palette::from_spec("1:2:3:4:5:6");
+
+        assert_eq!(
+            colorize(r"\{acc} {acc}Examples{r}", &palette),
+            "{acc} \x1b[1mExamples\x1b[0m"
+        );
+        assert_eq!(colorize(r"\\{acc}", &palette), r"\{acc}");
+        assert_eq!(colorize(r"\{", &palette), "{");
+    }
+
+    #[test]
+    fn renders_root_help() {
+        let spec = r#"{
+            meta {
+                name: "forge"
+                summary: 'Build and deploy project artifacts'
+                subcommand_required: true
+            }
+            command "build" {
+                meta { summary: 'Compile project targets' }
+            }
+            let v/verbose :flag => ENABLE_VERBOSE "Enable verbose logging"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let help_spec = HelpSpec::from_command(command);
+            let help = render_help(&help_spec, &[], &config("forge")).unwrap();
+
+            assert!(help.contains("forge: Build and deploy project artifacts"));
+            assert!(help.contains("Usage:"));
+            assert!(help.contains("forge COMMAND [OPTIONS]"));
+            assert!(help.contains("Available subcommands:"));
+            assert!(help.contains("build"));
+            assert!(help.contains("-v, --verbose"));
+            assert!(help.contains("-h, --help"));
+        });
+    }
+
+    #[test]
+    fn renders_subcommand_help_with_defaults() {
+        let spec = r#"{
+            meta {
+                name: "forge"
+                show_defaults: true
+            }
+            command "build" {
+                meta { summary: 'Compile project targets' }
+                let o/output :str "./dist" => BUILD_OUTPUT "Output directory"
+                let j/jobs :int "4" => BUILD_JOBS "Maximum parallel build jobs"
+            }
+        }"#;
+
+        with_parsed(spec, |command| {
+            let help_spec = HelpSpec::from_command(command);
+            let help = render_help(&help_spec, &["build"], &config("forge")).unwrap();
+
+            assert!(help.contains("forge build: Compile project targets"));
+            assert!(help.contains("forge build [OPTIONS]"));
+            assert!(help.contains("-o, --output"));
+            assert!(help.contains("(def: \"./dist\")"));
+            assert!(help.contains("-j, --jobs"));
+            assert!(help.contains("(def: 4)"));
+        });
+    }
+
+    #[test]
+    fn renders_missing_subcommand_error() {
+        let spec = r#"{
+            meta {
+                name: "forge"
+                subcommand_required: true
+            }
+            command "build" {
+                meta { summary: 'Compile project targets' }
+            }
+            command "deploy" {
+                meta { summary: 'Upload build artifacts' }
+            }
+        }"#;
+
+        with_parsed(spec, |command| {
+            let help_spec = HelpSpec::from_command(command);
+            let error = missing_subcommand_error(&help_spec, &config("forge"));
+
+            assert!(error.starts_with("ERROR: forge -> Missing subcommand..."));
+            assert!(error.contains("A subcommand is required, one of:"));
+            assert!(error.contains("  - build"));
+            assert!(error.contains("  - deploy"));
+        });
+    }
+
+    #[test]
+    fn renders_escaped_brace_in_epilog() {
+        let spec = r#"{
+            meta {
+                name: "forge"
+                epilog: "\{acc}literal{r}"
+            }
+        }"#;
+
+        with_parsed(spec, |command| {
+            let help_spec = HelpSpec::from_command(command);
+            let help = render_help(&help_spec, &[], &config("forge")).unwrap();
+
+            assert!(help.contains("{acc}literal"));
+        });
+    }
+
+    #[test]
+    fn renders_from_decoded_spec() {
+        let spec = r#"{
+            meta {
+                name: "forge"
+                summary: 'Build and deploy project artifacts'
+                subcommand_required: true
+            }
+            command "build" {
+                meta { summary: 'Compile project targets' }
+                let o/output :str "./dist" => BUILD_OUTPUT "Output directory"
+            }
+        }"#;
+
+        with_parsed(spec, |command| {
+            let encoded = HelpSpec::from_command(command).encode();
+            let decoded = HelpSpec::decode(&encoded).unwrap();
+            let help = render_help(&decoded, &["build"], &config("forge")).unwrap();
+
+            assert!(help.contains("forge build: Compile project targets"));
+            assert!(help.contains("-o, --output"));
+        });
+    }
+}
