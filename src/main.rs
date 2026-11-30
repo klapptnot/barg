@@ -1,7 +1,9 @@
 use barg::command::Command;
 use barg::completion::{complete, to_nu_json, to_tsv};
+use barg::emitter::{Format, emit};
 use barg::help::{HelpConfig, missing_subcommand_error, render_help};
 use barg::help_spec::HelpSpec;
+use barg::hydrate::hydrate;
 use barg::parser::Parser;
 use barg::types::StringPool;
 use std::env;
@@ -57,7 +59,34 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    let user_args = &args[2..];
+    let mut format = Format::Bash3;
+    let mut index = 2;
+    let mut user_args_start = args.len();
+
+    while index < args.len() {
+        match args[index].as_str() {
+            "--format" => {
+                let value = args.get(index + 1).ok_or("--format requires a value")?;
+                format = Format::parse(value)?;
+                index += 2;
+            }
+            "--" => {
+                user_args_start = index + 1;
+                break;
+            }
+            arg if arg.starts_with("--format=") => {
+                let value = arg.strip_prefix("--format=").unwrap();
+                format = Format::parse(value)?;
+                index += 1;
+            }
+            _ => {
+                user_args_start = index;
+                break;
+            }
+        }
+    }
+
+    let user_args = &args[user_args_start..];
     let config = HelpConfig {
         program: help_spec.program.clone(),
         color: env::var_os("NO_COLOR").is_none(),
@@ -76,8 +105,8 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         return Ok(ExitCode::FAILURE);
     }
 
-    // No help requested and no missing subcommand: keep the debug dump for now.
-    println!("{command:?}\n\n{pool:?}");
+    let result = hydrate(&command, user_args)?;
+    print!("{}", emit(format, &result));
 
     Ok(ExitCode::SUCCESS)
 }
