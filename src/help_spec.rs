@@ -19,10 +19,16 @@ pub struct HelpSpec {
     pub subcommand_required: bool,
     pub show_defaults: bool,
     pub epilog: Option<String>,
-    pub shape_declared: bool,
+    pub shape: Option<ShapeSpec>,
     pub subcommands: Vec<SubcommandSpec>,
     pub options: Vec<OptionSpec>,
     pub switches: Vec<SwitchSpec>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShapeSpec {
+    pub fixed: Vec<String>,
+    pub variadic: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,7 +133,24 @@ impl HelpSpec {
             subcommand_required: meta.map(|meta| meta.subcommand_required).unwrap_or(false),
             show_defaults: meta.map(|meta| meta.show_defaults).unwrap_or(false),
             epilog: meta.and_then(|meta| meta.epilog).map(str::to_string),
-            shape_declared: command.shape.declared,
+            shape: if command.shape.declared {
+                Some(ShapeSpec {
+                    fixed: command
+                        .shape
+                        .fixed
+                        .as_ref()
+                        .map(|fixed| {
+                            fixed
+                                .iter()
+                                .map(|value_type| value_type.as_str().to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    variadic: Some(command.shape.variaditic.as_str().to_string()),
+                })
+            } else {
+                None
+            },
             subcommands,
             options,
             switches,
@@ -160,7 +183,18 @@ impl HelpSpec {
         encoder.bool(self.subcommand_required);
         encoder.bool(self.show_defaults);
         encoder.opt_string(self.epilog.as_deref());
-        encoder.bool(self.shape_declared);
+
+        match &self.shape {
+            Some(shape) => {
+                encoder.u8(1);
+                encoder.u32(shape.fixed.len() as u32);
+                for fixed in &shape.fixed {
+                    encoder.string(fixed);
+                }
+                encoder.opt_string(shape.variadic.as_deref());
+            }
+            None => encoder.u8(0),
+        }
 
         encoder.u32(self.subcommands.len() as u32);
         for subcommand in &self.subcommands {
@@ -201,7 +235,20 @@ impl HelpSpec {
         let subcommand_required = decoder.bool()?;
         let show_defaults = decoder.bool()?;
         let epilog = decoder.opt_string()?;
-        let shape_declared = decoder.bool()?;
+
+        let shape = match decoder.u8()? {
+            0 => None,
+            1 => {
+                let count = decoder.u32()? as usize;
+                let mut fixed = Vec::with_capacity(count);
+                for _ in 0..count {
+                    fixed.push(decoder.string()?);
+                }
+                let variadic = decoder.opt_string()?;
+                Some(ShapeSpec { fixed, variadic })
+            }
+            other => return Err(HelpSpecError::InvalidShape(other)),
+        };
 
         let subcommand_count = decoder.u32()? as usize;
         let mut subcommands = Vec::with_capacity(subcommand_count);
@@ -251,7 +298,7 @@ impl HelpSpec {
             subcommand_required,
             show_defaults,
             epilog,
-            shape_declared,
+            shape,
             subcommands,
             options,
             switches,
@@ -282,6 +329,7 @@ pub enum HelpSpecError {
     InvalidBool(u8),
     InvalidChar(u32),
     InvalidValueCompletion(u8),
+    InvalidShape(u8),
     TrailingBytes,
 }
 
@@ -295,6 +343,7 @@ impl fmt::Display for HelpSpecError {
             HelpSpecError::InvalidValueCompletion(value) => {
                 write!(f, "invalid value completion tag {value}")
             }
+            HelpSpecError::InvalidShape(value) => write!(f, "invalid shape tag {value}"),
             HelpSpecError::TrailingBytes => write!(f, "trailing bytes after help spec"),
         }
     }

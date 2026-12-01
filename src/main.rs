@@ -2,7 +2,7 @@ use barg::command::Command;
 use barg::completion::{complete, to_nu_json, to_tsv};
 use barg::emitter::{Format, emit};
 use barg::help::{HelpConfig, missing_subcommand_error, render_help};
-use barg::help_spec::HelpSpec;
+use barg::help_spec::{HelpSpec, ShapeSpec, SubcommandSpec};
 use barg::hydrate::hydrate;
 use barg::parser::Parser;
 use barg::types::StringPool;
@@ -10,6 +10,16 @@ use std::env;
 use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::process::ExitCode;
+
+enum Mode {
+    Run(Format),
+    Comp(CompFormat),
+}
+
+enum CompFormat {
+    Tsv,
+    Nu,
+}
 
 fn main() -> ExitCode {
     match run() {
@@ -25,12 +35,41 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
 
     if args.len() < 2 {
-        eprintln!("Usage: barg [file|-] [args...]");
+        eprintln!("Usage: barg [run:<fmt>|comp:<fmt>] <file|-> [args...]");
+        eprintln!("       barg help [run|comp|help]");
         return Ok(ExitCode::FAILURE);
     }
 
-    let input_fd: Box<dyn Read> = if args[1] != "-" {
-        Box::new(File::open(&args[1])?)
+    if args[1] == "help" {
+        let config = HelpConfig {
+            program: "barg".to_string(),
+            color: env::var_os("NO_COLOR").is_none(),
+        };
+        let spec = cli_help_spec();
+        let path: Vec<&str> = match args.get(2).map(String::as_str) {
+            Some("run") => vec!["run"],
+            Some("comp") => vec!["comp"],
+            Some("help") => vec!["help"],
+            _ => Vec::new(),
+        };
+
+        print!("{}", render_help(&spec, &path, &config)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let (mode, spec_index) = parse_mode(&args[1])?;
+
+    if spec_index >= args.len() {
+        eprintln!("Usage: barg [run:<fmt>|comp:<fmt>] <file|-> [args...]");
+        eprintln!("       barg help [run|comp|help]");
+        return Ok(ExitCode::FAILURE);
+    }
+
+    let spec_path = &args[spec_index];
+    let user_args = &args[spec_index + 1..];
+
+    let input_fd: Box<dyn Read> = if spec_path != "-" {
+        Box::new(File::open(spec_path)?)
     } else {
         Box::new(io::stdin())
     };
@@ -44,71 +83,130 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     // artifact would decode this from its help section instead.
     let help_spec = HelpSpec::from_command(&command);
 
-    // Completion modes: `barg <spec> @tsvcomp <prog> <args...>`.
-    if args.len() >= 3 && (args[2] == "@tsvcomp" || args[2] == "@nucomp") {
-        let mode = args[2].as_str();
-        let completion_args = if args.len() > 4 { &args[4..] } else { &[] };
-        let completions = complete(&help_spec, completion_args);
+    match mode {
+        Mode::Comp(format) => {
+            let completions = complete(&help_spec, user_args);
 
-        match mode {
-            "@tsvcomp" => print!("{}", to_tsv(&completions)),
-            "@nucomp" => print!("{}", to_nu_json(&completions)),
-            _ => unreachable!(),
+            match format {
+                CompFormat::Tsv => print!("{}", to_tsv(&completions)),
+                CompFormat::Nu => print!("{}", to_nu_json(&completions)),
+            }
+
+            Ok(ExitCode::SUCCESS)
         }
+        Mode::Run(format) => {
+            let config = HelpConfig {
+                program: help_spec.program.clone(),
+                color: env::var_os("NO_COLOR").is_none(),
+            };
 
-        return Ok(ExitCode::SUCCESS);
-    }
+            let path = resolve_path(&help_spec, user_args);
+            let wants_help = user_args.iter().any(|arg| arg == "-h" || arg == "--help");
 
-    let mut format = Format::Bash3;
-    let mut index = 2;
-    let mut user_args_start = args.len();
+            if wants_help && help_spec.help_enabled {
+                print!("{}", render_help(&help_spec, &path, &config)?);
+                return Ok(ExitCode::SUCCESS);
+            }
 
-    while index < args.len() {
-        match args[index].as_str() {
-            "--format" => {
-                let value = args.get(index + 1).ok_or("--format requires a value")?;
-                format = Format::parse(value)?;
-                index += 2;
+            if path.is_empty() && help_spec.subcommand_required && !help_spec.subcommands.is_empty()
+            {
+                eprintln!("{}", missing_subcommand_error(&help_spec, &config));
+                return Ok(ExitCode::FAILURE);
             }
-            "--" => {
-                user_args_start = index + 1;
-                break;
-            }
-            arg if arg.starts_with("--format=") => {
-                let value = arg.strip_prefix("--format=").unwrap();
-                format = Format::parse(value)?;
-                index += 1;
-            }
-            _ => {
-                user_args_start = index;
-                break;
-            }
+
+            let result = hydrate(&command, user_args)?;
+            print!("{}", emit(format, &result));
+
+            Ok(ExitCode::SUCCESS)
         }
     }
+}
 
-    let user_args = &args[user_args_start..];
-    let config = HelpConfig {
-        program: help_spec.program.clone(),
-        color: env::var_os("NO_COLOR").is_none(),
-    };
-
-    let path = resolve_path(&help_spec, user_args);
-    let wants_help = user_args.iter().any(|arg| arg == "-h" || arg == "--help");
-
-    if wants_help && help_spec.help_enabled {
-        print!("{}", render_help(&help_spec, &path, &config)?);
-        return Ok(ExitCode::SUCCESS);
+/// Help for the `barg` CLI itself, rendered with the same `HelpSpec` engine.
+fn cli_help_spec() -> HelpSpec {
+    HelpSpec {
+        program: "barg".to_string(),
+        summary: Some(
+            "DSL/VM based argument parser, help generator, and completion engine".to_string(),
+        ),
+        help_enabled: false,
+        subcommand_required: true,
+        subcommands: vec![
+            SubcommandSpec {
+                name: "run".to_string(),
+                help: HelpSpec {
+                    summary: Some(
+                        "Parse args and emit results (bash3, bash4, python3, json)".to_string(),
+                    ),
+                    shape: Some(ShapeSpec {
+                        fixed: vec!["file".to_string()],
+                        variadic: Some("cmd".to_string()),
+                    }),
+                    epilog: Some(
+                        "{acc}Examples{r}:\n  {cmd}barg{r} run:json spec.barg build --release\n  {cmd}barg{r} run:bash3 spec.barg deploy --github --token \"$TOKEN\"\n  {cmd}barg{r} run:python3 spec.barg build --jobs 8"
+                            .to_string(),
+                    ),
+                    ..Default::default()
+                },
+            },
+            SubcommandSpec {
+                name: "comp".to_string(),
+                help: HelpSpec {
+                    summary: Some("Emit shell completions (tsv, nu)".to_string()),
+                    shape: Some(ShapeSpec {
+                        fixed: vec!["file".to_string()],
+                        variadic: Some("cmd".to_string()),
+                    }),
+                    epilog: Some(
+                        "{acc}Examples{r}:\n  {cmd}barg{r} comp:tsv spec.barg build --\n  {cmd}barg{r} comp:nu spec.barg"
+                            .to_string(),
+                    ),
+                    ..Default::default()
+                },
+            },
+            SubcommandSpec {
+                name: "help".to_string(),
+                help: HelpSpec {
+                    summary: Some("Show this help message".to_string()),
+                    epilog: Some(
+                        "{acc}Examples{r}:\n  {cmd}barg{r} help\n  {cmd}barg{r} help run\n  {cmd}barg{r} help comp"
+                            .to_string(),
+                    ),
+                    ..Default::default()
+                },
+            },
+        ],
+        epilog: Some(
+            "{acc}Examples{r}:\n  {cmd}barg{r} run:json spec.barg build --release\n  {cmd}barg{r} comp:tsv spec.barg build --"
+                .to_string(),
+        ),
+        ..Default::default()
     }
+}
 
-    if path.is_empty() && help_spec.subcommand_required && !help_spec.subcommands.is_empty() {
-        eprintln!("{}", missing_subcommand_error(&help_spec, &config));
-        return Ok(ExitCode::FAILURE);
+/// Parse the leading `run:<fmt>` / `comp:<fmt>` subcommand.
+///
+/// Anything else is treated as the spec path with `run:json` as the default.
+fn parse_mode(arg: &str) -> Result<(Mode, usize), Box<dyn std::error::Error>> {
+    if let Some(format) = arg.strip_prefix("run:") {
+        let format = if format.is_empty() {
+            Format::Json
+        } else {
+            Format::parse(format)?
+        };
+
+        Ok((Mode::Run(format), 2))
+    } else if let Some(format) = arg.strip_prefix("comp:") {
+        let format = match format {
+            "" | "tsv" | "tsvcomp" => CompFormat::Tsv,
+            "nu" | "nucomp" => CompFormat::Nu,
+            _ => return Err(format!("unknown completion format: {format}").into()),
+        };
+
+        Ok((Mode::Comp(format), 2))
+    } else {
+        Ok((Mode::Run(Format::Json), 1))
     }
-
-    let result = hydrate(&command, user_args)?;
-    print!("{}", emit(format, &result));
-
-    Ok(ExitCode::SUCCESS)
 }
 
 /// Walk the leading subcommand chain from `args`, ignoring flags and values.

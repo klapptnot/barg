@@ -24,7 +24,7 @@ use std::borrow::Cow;
 use std::error::Error;
 use std::fmt;
 
-use crate::help_spec::{HelpSpec, OptionSpec, SwitchArgSpec, SwitchSpec};
+use crate::help_spec::{HelpSpec, OptionSpec, ShapeSpec, SwitchArgSpec, SwitchSpec};
 
 /// ANSI palette used by `barg.sh`.
 ///
@@ -286,25 +286,27 @@ pub fn render_help(
                 }
             }
         }
+
+        // The help flag is only advertised when help is enabled for this command.
+        if spec.help_enabled {
+            render_line(
+                &mut out,
+                "  -h, --help",
+                "flag",
+                "Show this help message and exit",
+                false,
+                &palette,
+            );
+        }
     }
 
-    // The help flag is always available.
-    render_line(
-        &mut out,
-        "  -h, --help",
-        "flag",
-        "Show this help message and exit",
-        false,
-        &palette,
-    );
-
     // Footer.
-    if path.is_empty() {
-        if let Some(epilog) = &spec.epilog {
-            out.push('\n');
-            out.push_str(&colorize(epilog, &palette));
+    if let Some(epilog) = &spec.epilog {
+        if !out.ends_with("\n\n") {
             out.push('\n');
         }
+        out.push_str(&colorize(epilog, &palette));
+        out.push('\n');
     }
 
     Ok(out)
@@ -384,6 +386,24 @@ pub fn colorize(text: &str, palette: &Palette) -> String {
     }
 
     out.push_str(rest);
+    out
+}
+
+fn render_shape(shape: &Option<ShapeSpec>) -> String {
+    let Some(shape) = shape else {
+        return String::new();
+    };
+
+    let mut out = String::new();
+
+    for fixed in &shape.fixed {
+        out.push_str(&format!(" <{fixed}>"));
+    }
+
+    if let Some(variadic) = &shape.variadic {
+        out.push_str(&format!(" *{variadic}"));
+    }
+
     out
 }
 
