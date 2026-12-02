@@ -109,25 +109,29 @@ pub fn complete(root: &HelpSpec, args: &[String]) -> Vec<Completion> {
     // current word. Flags are skipped; matching non-flags descend.
     let mut spec = root;
     let mut selected_subcommand = false;
+    let mut seen_flag = false;
     for arg in args.iter().take(args.len().saturating_sub(1)) {
         if arg.starts_with('-') {
-            continue;
+            seen_flag = true;
+            break;
         }
         if let Some(subcommand) = spec.subcommands.iter().find(|sub| sub.name == *arg) {
             spec = &subcommand.help;
             selected_subcommand = true;
+        } else {
+            break;
         }
     }
 
     // A value is expected: complete it, or return nothing (the fixed behavior).
-    if let Some(option) = find_option(spec, prev) {
+    if let Some(option) = find_option(spec, root, prev) {
         if option.type_name != "flag" {
             return complete_values(option, prev, curr);
         }
     }
 
-    // Command position: suggest subcommands.
-    if !spec.subcommands.is_empty() && !curr.starts_with('-') {
+    // Command position: suggest subcommands only before any flag is seen.
+    if !seen_flag && !spec.subcommands.is_empty() && !curr.starts_with('-') {
         return spec
             .subcommands
             .iter()
@@ -152,14 +156,56 @@ pub fn complete(root: &HelpSpec, args: &[String]) -> Vec<Completion> {
     let mut long_opts = Vec::new();
     let mut short_opts = Vec::new();
 
-    for option in &spec.options {
+    let mut options: Vec<&OptionSpec> = spec.options.iter().collect();
+    let mut switches: Vec<&SwitchSpec> = spec.switches.iter().collect();
+
+    // Root options/switches are global, so they also apply to subcommands.
+    if !std::ptr::eq(spec, root) {
+        for option in &root.options {
+            if !spec
+                .options
+                .iter()
+                .any(|local| local.long == option.long && local.short == option.short)
+            {
+                options.push(option);
+            }
+        }
+
+        for switch in &root.switches {
+            if !spec
+                .switches
+                .iter()
+                .any(|local| local.name == switch.name && local.label == switch.label)
+            {
+                switches.push(switch);
+            }
+        }
+    }
+
+    options.sort_by_key(|option| {
+        option
+            .long
+            .clone()
+            .or_else(|| option.short.map(|short| short.to_string()))
+            .unwrap_or_default()
+    });
+
+    switches.sort_by_key(|switch| {
+        switch
+            .name
+            .clone()
+            .or_else(|| switch.label.clone())
+            .unwrap_or_default()
+    });
+
+    for option in options {
         if is_used(args, option.short, option.long.as_deref()) {
             continue;
         }
         push_option_completions(option, curr, show_defaults, &mut long_opts, &mut short_opts);
     }
 
-    for switch in &spec.switches {
+    for switch in switches {
         for arg in &switch.args {
             if is_used(args, arg.short, arg.long.as_deref()) {
                 continue;
@@ -176,22 +222,25 @@ pub fn complete(root: &HelpSpec, args: &[String]) -> Vec<Completion> {
     long_opts
 }
 
-fn find_option<'a>(spec: &'a HelpSpec, prev: &str) -> Option<&'a OptionSpec> {
+fn find_option<'a>(spec: &'a HelpSpec, root: &'a HelpSpec, prev: &str) -> Option<&'a OptionSpec> {
     if prev.is_empty() {
         return None;
     }
 
-    spec.options.iter().find(|option| {
-        option
-            .long
-            .as_ref()
-            .map(|long| format!("--{long}") == prev)
-            .unwrap_or(false)
-            || option
-                .short
-                .map(|short| format!("-{short}") == prev)
+    spec.options
+        .iter()
+        .chain(root.options.iter())
+        .find(|option| {
+            option
+                .long
+                .as_ref()
+                .map(|long| format!("--{long}") == prev)
                 .unwrap_or(false)
-    })
+                || option
+                    .short
+                    .map(|short| format!("-{short}") == prev)
+                    .unwrap_or(false)
+        })
 }
 
 fn complete_values(option: &OptionSpec, prev: &str, curr: &str) -> Vec<Completion> {
@@ -293,14 +342,12 @@ fn push_switch_completions(
     long_opts: &mut Vec<Completion>,
     short_opts: &mut Vec<Completion>,
 ) {
-    let type_label = format!(
-        "*{}",
-        switch
-            .name
-            .as_deref()
-            .or(switch.label.as_deref())
-            .unwrap_or("switch")
-    );
+    let type_label = switch
+        .name
+        .as_deref()
+        .or(switch.label.as_deref())
+        .unwrap_or("switch")
+        .to_string();
     let description = arg.desc.clone().unwrap_or_default();
 
     if let Some(long) = &arg.long {

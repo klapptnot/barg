@@ -51,7 +51,7 @@ impl<'a> Parser<'a> {
     }
 
     pub fn stage_token(&self, max_size: usize) -> Result<&'a str, Box<dyn std::error::Error>> {
-        let tok = self.next_token(max_size)?;
+        let tok = self.next_token_with(max_size, true)?;
         *self.token.borrow_mut() = Some(tok);
 
         Ok(tok)
@@ -68,8 +68,17 @@ impl<'a> Parser<'a> {
     }
 
     pub fn next_token(&self, max_size: usize) -> Result<&'a str, Box<dyn std::error::Error>> {
+        self.next_token_with(max_size, false)
+    }
+
+    /// Like [`Parser::next_token`], but optionally allows `-` inside the token
+    pub fn next_token_with(
+        &self,
+        max_size: usize,
+        allow_hyphen: bool,
+    ) -> Result<&'a str, Box<dyn std::error::Error>> {
         let buf = &mut [0u8; 512];
-        let tok = self.next_token_ephemeral(buf, max_size)?;
+        let tok = self.next_token_ephemeral(buf, max_size, allow_hyphen)?;
         Ok(self.pool.push(tok))
     }
 
@@ -77,6 +86,7 @@ impl<'a> Parser<'a> {
         &self,
         buf: &'r mut [u8],
         max_size: usize,
+        allow_hyphen: bool,
     ) -> Result<&'r str, Box<dyn std::error::Error>>
     where
         'a: 'r,
@@ -99,7 +109,12 @@ impl<'a> Parser<'a> {
             }
 
             for &b in buffer {
-                if !b.is_ascii_alphanumeric() && b != b'_' {
+                if b == b'#' {
+                    byte = Some(' ');
+                    break;
+                }
+
+                if !b.is_ascii_alphanumeric() && b != b'_' && !(allow_hyphen && b == b'-') {
                     byte = Some(b as char);
                     break;
                 }
@@ -113,16 +128,18 @@ impl<'a> Parser<'a> {
                 len += 1;
             }
 
+            let new = len - buf_len;
+
             if byte.is_some() {
-                buf[buf_len..buf_len + len].copy_from_slice(&buffer[..len]);
+                buf[buf_len..len].copy_from_slice(&buffer[..new]);
                 word = str::from_utf8(&buf[..len])?;
-                reader.consume(len - buf_len);
+                reader.consume(new);
                 break;
             }
 
-            buf[buf_len..buf_len + len].copy_from_slice(&buffer[..len]);
-            buf_len += len;
-            reader.consume(len);
+            buf[buf_len..len].copy_from_slice(&buffer[..new]);
+            buf_len = len;
+            reader.consume(new);
         }
 
         *self.delim.borrow_mut() = byte;
@@ -166,7 +183,7 @@ impl<'a> Parser<'a> {
 
     pub fn expect_bool(&self) -> Result<bool, Box<dyn Error>> {
         let buf = &mut [0u8; 8];
-        let w = self.next_token_ephemeral(buf, 5)?;
+        let w = self.next_token_ephemeral(buf, 5, false)?;
 
         match w {
             "true" => Ok(true),
@@ -177,6 +194,9 @@ impl<'a> Parser<'a> {
 }
 
 fn skip_whitespace(reader: &mut BufReader<Box<dyn Read>>) -> io::Result<(&[u8], usize)> {
+    let mut skipped = 0;
+    let mut in_comment = false;
+
     loop {
         let buffer = reader.fill_buf()?;
         if buffer.is_empty() {
@@ -186,14 +206,50 @@ fn skip_whitespace(reader: &mut BufReader<Box<dyn Read>>) -> io::Result<(&[u8], 
             ));
         }
 
-        if let Some(start) = buffer.iter().position(|&b| !b.is_ascii_whitespace()) {
-            reader.consume(start);
-            return Ok((reader.fill_buf()?, start));
-        } else {
-            let length = buffer.len();
-            reader.consume(length);
+        if in_comment {
+            let end = comment_end(buffer);
+            let done = buffer[end - 1] == b'\n';
+            reader.consume(end);
+            skipped += end;
+            in_comment = !done;
+            continue;
         }
+
+        let ws = buffer
+            .iter()
+            .position(|&b| !b.is_ascii_whitespace())
+            .unwrap_or(buffer.len());
+        let all_whitespace = ws == buffer.len();
+
+        if ws > 0 {
+            reader.consume(ws);
+            skipped += ws;
+        }
+
+        if all_whitespace {
+            continue;
+        }
+
+        let buffer = reader.fill_buf()?;
+        if buffer[0] == b'#' {
+            let end = comment_end(buffer);
+            let done = buffer[end - 1] == b'\n';
+            reader.consume(end);
+            skipped += end;
+            in_comment = !done;
+            continue;
+        }
+
+        return Ok((reader.fill_buf()?, skipped));
     }
+}
+
+fn comment_end(buffer: &[u8]) -> usize {
+    buffer
+        .iter()
+        .position(|&b| b == b'\n')
+        .map(|i| i + 1)
+        .unwrap_or(buffer.len())
 }
 
 // Changed: Added pool and overflows as separate arguments

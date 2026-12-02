@@ -34,10 +34,37 @@ pub fn hydrate(
     let mut result = BTreeMap::new();
     let mut used = vec![false; argv.len()];
 
-    let mut path = vec![command.name.to_string()];
-    hydrate_command(command, argv, &mut result, &mut used, &mut path)?;
+    let chain = resolve_subcommands(command, argv);
 
+    hydrate_options(command, argv, &mut result, &mut used)?;
+    for (index, subcommand) in &chain {
+        used[*index] = true;
+        hydrate_options(subcommand, argv, &mut result, &mut used)?;
+    }
+
+    let mut path = vec![command.name.to_string()];
+    for (_, subcommand) in &chain {
+        path.push(subcommand.name.to_string());
+    }
     result.insert("BARG_COMMAND".to_string(), Value::Array(path));
+
+    if let Some(spare_var) = command.meta.as_ref().and_then(|meta| meta.spare_args_var) {
+        let spare: Vec<String> = argv
+            .iter()
+            .enumerate()
+            .filter(|(index, arg)| !used[*index] && !arg.starts_with('-'))
+            .map(|(_, arg)| arg.clone())
+            .collect();
+
+        result.insert(
+            format!("{spare_var}_COUNT"),
+            Value::Scalar(spare.len().to_string()),
+        );
+
+        if !spare.is_empty() {
+            result.insert(spare_var.to_string(), Value::Array(spare));
+        }
+    }
 
     for (index, arg) in argv.iter().enumerate() {
         if !used[index] && arg.starts_with('-') && arg != "--" {
@@ -48,12 +75,11 @@ pub fn hydrate(
     Ok(result)
 }
 
-fn hydrate_command(
+fn hydrate_options(
     command: &Command<'_>,
     argv: &[String],
     result: &mut BTreeMap<String, Value>,
     used: &mut [bool],
-    path: &mut Vec<String>,
 ) -> Result<(), HydrateError> {
     for param in command.options.values() {
         let label = param.label.unwrap_or("?");
@@ -72,7 +98,6 @@ fn hydrate_command(
 
                     let value = value_index
                         .map(|value_index| argv[value_index].clone())
-                        .or_else(|| param.def.map(str::to_string))
                         .ok_or_else(|| HydrateError::MissingValue(label.to_string()))?;
 
                     result.insert(label.to_string(), Value::Scalar(value));
@@ -120,12 +145,6 @@ fn hydrate_command(
         }
     }
 
-    if let Some((index, subcommand)) = find_subcommand(command, argv) {
-        used[index] = true;
-        path.push(subcommand.name.to_string());
-        hydrate_command(subcommand, argv, result, used, path)?;
-    }
-
     Ok(())
 }
 
@@ -171,20 +190,29 @@ fn next_value_index(argv: &[String], index: usize) -> Option<usize> {
     }
 }
 
-fn find_subcommand<'a>(
-    command: &'a Command<'a>,
+/// Resolve the leading subcommand chain. Commands stack at the left of
+/// options: the chain stops at the first flag or non-subcommand token.
+fn resolve_subcommands<'a>(
+    root: &'a Command<'a>,
     argv: &[String],
-) -> Option<(usize, &'a Command<'a>)> {
+) -> Vec<(usize, &'a Command<'a>)> {
+    let mut chain = Vec::new();
+    let mut current = root;
+
     for (index, arg) in argv.iter().enumerate() {
         if arg.starts_with('-') {
-            continue;
+            break;
         }
-        if let Some(subcommand) = command.commands.get(arg.as_str()) {
-            return Some((index, subcommand));
+
+        if let Some(subcommand) = current.commands.get(arg.as_str()) {
+            chain.push((index, subcommand));
+            current = subcommand;
+        } else {
+            break;
         }
     }
 
-    None
+    chain
 }
 
 #[cfg(test)]
@@ -278,6 +306,30 @@ mod tests {
                 hydrate(command, &[]),
                 Err(HydrateError::MissingRequired("API_TOKEN".to_string()))
             );
+        });
+    }
+
+    #[test]
+    fn rejects_missing_value_even_with_default() {
+        let spec = r#"{
+            meta { name: "demo" }
+            let a :str "x" => A "d"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let result = hydrate(command, &[]).unwrap();
+            assert_eq!(result.get("A"), Some(&Value::Scalar("x".to_string())));
+
+            for argv in [
+                vec!["-a".to_string()],
+                vec!["-a".to_string(), "--".to_string()],
+                vec!["-a".to_string(), "--".to_string(), "y".to_string()],
+            ] {
+                assert!(matches!(
+                    hydrate(command, &argv),
+                    Err(HydrateError::MissingValue { .. })
+                ));
+            }
         });
     }
 

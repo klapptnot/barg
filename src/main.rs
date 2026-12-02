@@ -209,14 +209,15 @@ fn parse_mode(arg: &str) -> Result<(Mode, usize), Box<dyn std::error::Error>> {
     }
 }
 
-/// Walk the leading subcommand chain from `args`, ignoring flags and values.
+/// Walk the leading subcommand chain from `args`. Commands stack at the left
+/// of options, so the chain stops at the first flag or non-subcommand token.
 fn resolve_path<'a>(root: &'a HelpSpec, args: &'a [String]) -> Vec<&'a str> {
     let mut path = Vec::new();
     let mut current = root;
 
     for arg in args {
         if arg.starts_with('-') {
-            continue;
+            break;
         }
 
         if let Some(subcommand) = current
@@ -226,6 +227,8 @@ fn resolve_path<'a>(root: &'a HelpSpec, args: &'a [String]) -> Vec<&'a str> {
         {
             path.push(subcommand.name.as_str());
             current = &subcommand.help;
+        } else {
+            break;
         }
     }
 

@@ -245,7 +245,7 @@ pub fn render_help(
     };
 
     let options_str = if has_options { " [OPTIONS]" } else { "" };
-    let spare = if spec.shape_declared { " ..." } else { "" };
+    let spare = render_shape(&spec.shape);
 
     out.push_str(&format!(
         "{}Usage{}:\n {}{}{}{}{}{}\n\n",
@@ -276,6 +276,7 @@ pub fn render_help(
 
     if has_options {
         out.push_str(&format!("{}Options{}:\n", palette.acc, palette.reset));
+
         for entry in entries {
             match entry {
                 Entry::Option(option) => render_option(&mut out, option, &palette, show_defaults),

@@ -25,12 +25,12 @@ pub struct Metablock<'a> {
     pub help_enabled: bool,
     /// Show default values in help message, and completions
     pub show_defaults: bool,
-    /// Whether completions are enabled for this command/subtree.
-    pub completion_enabled: bool,
     /// Whether this command requires a subcommand to be valid.
     pub subcommand_required: bool,
     /// Optional footer shown after the options (examples, notes, ...).
     pub epilog: Option<&'a str>,
+    /// Variable name that receives leftover positional arguments.
+    pub spare_args_var: Option<&'a str>,
 }
 
 #[derive(Debug, Default)]
@@ -201,9 +201,9 @@ impl<'a> Metablock<'a> {
             author: None,
             help_enabled: true,
             show_defaults: false,
-            completion_enabled: true,
             subcommand_required: false,
             epilog: None,
+            spare_args_var: None,
         }
     }
 
@@ -238,14 +238,14 @@ impl<'a> Metablock<'a> {
                 "show_defaults" => {
                     self.show_defaults = parser.expect_bool()?;
                 }
-                "completion_enabled" => {
-                    self.completion_enabled = parser.expect_bool()?;
-                }
                 "subcommand_required" => {
                     self.subcommand_required = parser.expect_bool()?;
                 }
                 "epilog" | "examples" => {
                     self.epilog = Some(parser.expect_string()?);
+                }
+                "spare_args_var" => {
+                    self.spare_args_var = Some(parser.expect_string()?);
                 }
                 _ => {
                     return Err(format!("Unknown meta key: {}", key).into());
@@ -266,7 +266,7 @@ impl<'a> Parameter<'a> {
     }
 
     pub fn parse(mut self, parser: &'a Parser) -> Result<Self, Box<dyn Error>> {
-        let flag = parser.next_token(64)?;
+        let flag = parser.next_token_with(64, true)?;
         let delim = parser.take_delim().expect(PARSER_EXPECT);
 
         self.long = if delim == '/' {
@@ -275,7 +275,10 @@ impl<'a> Parameter<'a> {
             }
             self.short = flag.chars().next();
 
-            Some(parser.next_token(64)?)
+            Some(parser.next_token_with(64, true)?)
+        } else if flag.len() == 1 {
+            self.short = flag.chars().next();
+            None
         } else {
             Some(flag)
         };
@@ -356,7 +359,7 @@ impl<'a> SwitchGroup<'a> {
         parser.expect('{')?;
 
         loop {
-            let flag = parser.next_token(64)?;
+            let flag = parser.next_token_with(64, true)?;
             let d = parser.take_delim().expect(PARSER_EXPECT);
 
             if '}' == d {
@@ -376,7 +379,10 @@ impl<'a> SwitchGroup<'a> {
                 }
                 arg.short = flag.chars().next();
 
-                Some(parser.next_token(64)?)
+                Some(parser.next_token_with(64, true)?)
+            } else if flag.len() == 1 {
+                arg.short = flag.chars().next();
+                None
             } else {
                 Some(flag)
             };
@@ -478,5 +484,108 @@ fn map_value_type(raw: &str) -> Result<ValueType, Box<dyn Error>> {
         "pid" => Ok(ValueType::Pid),
         "flag" => Ok(ValueType::Flag),
         _ => Err(format!("Unknown type: {raw}",).into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::Parser;
+    use crate::types::StringPool;
+    use std::io::{BufReader, Cursor, Read};
+
+    fn with_parsed<R>(spec: &str, f: impl FnOnce(&Command<'_>) -> R) -> R {
+        with_parsed_capacity(spec, 8 * 1024, f)
+    }
+
+    fn with_parsed_capacity<R>(
+        spec: &str,
+        capacity: usize,
+        f: impl FnOnce(&Command<'_>) -> R,
+    ) -> R {
+        let pool = StringPool::new(1024);
+        let reader = BufReader::with_capacity(
+            capacity,
+            Box::new(Cursor::new(spec.as_bytes().to_vec())) as Box<dyn Read>,
+        );
+        let parser = Parser::new(reader, &pool);
+        let command = Command::new(None).parse(&parser).unwrap();
+        f(&command)
+    }
+
+    #[test]
+    fn ignores_line_comments() {
+        let spec = r#"
+            # leading comment
+            {
+                # inside the root block
+                meta {
+                    name: "forge" # trailing comment
+                    summary: 'Build and deploy' # another
+                }
+                # a comment between declarations
+                command "build" { # after the brace
+                    meta { summary: 'Compile' }
+                    let v/verbose :flag => ENABLE_VERBOSE "Verbose" # end of line
+                }
+                let q/quiet :flag => ENABLE_QUIET "Quiet"
+            }
+            # trailing comment
+        "#;
+
+        with_parsed(spec, |command| {
+            assert_eq!(command.name, "forge");
+            let build = command.commands.get("build").unwrap();
+            assert!(build.options.contains_key("ENABLE_VERBOSE"));
+            assert!(command.options.contains_key("ENABLE_QUIET"));
+        });
+    }
+
+    #[test]
+    fn keeps_hash_inside_strings() {
+        let spec = r#"{
+            meta { name: "forge" }
+            let t/tag :str "" => TAG "Use #hashtags" # real comment
+        }"#;
+
+        with_parsed(spec, |command| {
+            let param = command.options.get("TAG").unwrap();
+            assert_eq!(param.desc, Some("Use #hashtags"));
+        });
+    }
+
+    #[test]
+    fn token_spanning_buffer_boundary() {
+        let spec = "{ meta { help_enabled: false } }";
+
+        with_parsed_capacity(spec, 4, |command| {
+            let meta = command.meta.as_ref().unwrap();
+            assert!(!meta.help_enabled);
+        });
+    }
+
+    #[test]
+    fn ignores_long_comments_spanning_buffers() {
+        let mut spec = String::from("{\n  meta { name: \"forge\" }\n  # ");
+        spec.push_str(&"x".repeat(20_000));
+        spec.push_str("\n  let v/verbose :flag => ENABLE_VERBOSE \"Verbose\"\n}\n");
+
+        with_parsed(&spec, |command| {
+            assert!(command.options.contains_key("ENABLE_VERBOSE"));
+        });
+    }
+
+    #[test]
+    fn comment_terminates_token_without_whitespace() {
+        let spec = r#"{
+            meta { name: "forge" }
+            let v/verbose :flag => ENABLE_VERBOSE#comment
+                "Verbose"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let param = command.options.get("ENABLE_VERBOSE").unwrap();
+            assert_eq!(param.desc, Some("Verbose"));
+        });
     }
 }
