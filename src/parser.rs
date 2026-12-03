@@ -1,32 +1,122 @@
 use crate::types::StringPool;
-use std::cell::RefCell;
+use memmap2::Mmap;
+use std::cell::{Cell, RefCell};
 use std::error::Error;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufReader, Read};
 
 pub static PARSER_EXPECT: &str = "This parser:: variant should not return Option::None";
 
-// enum ParserError<'a> {
-//     EofReached,
-//     ExpectGot(usize),
-//     ExpectFound(&'a str),
-// }
-//
+#[allow(dead_code)]
+enum Backing {
+    Mmap(Mmap),
+    Owned(String),
+}
+
+/// Whole-input source with line/column tracking.
+///
+/// Files are memory-mapped; stdin is read into a `String`. The `text` view is
+/// tied to the backing storage, which the `Source` owns.
+pub struct Source {
+    _backing: Backing,
+    text: &'static str,
+    pos: usize,
+    line: usize,
+    column: usize,
+}
+
+impl Source {
+    pub fn from_mmap(mmap: Mmap) -> Result<Self, io::Error> {
+        let text = std::str::from_utf8(mmap.as_ref())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "schema is not valid UTF-8"))?;
+        // SAFETY: `mmap` is moved into `_backing` and lives as long as `self`.
+        let text: &'static str = unsafe { std::mem::transmute(text) };
+
+        Ok(Self {
+            _backing: Backing::Mmap(mmap),
+            text,
+            pos: 0,
+            line: 1,
+            column: 1,
+        })
+    }
+
+    pub fn from_string(input: String) -> Self {
+        // SAFETY: moving the `String` into `_backing` does not move its heap
+        // allocation, and the `String` lives as long as `self`.
+        let text: &'static str = unsafe { std::mem::transmute(input.as_str()) };
+
+        Self {
+            _backing: Backing::Owned(input),
+            text,
+            pos: 0,
+            line: 1,
+            column: 1,
+        }
+    }
+
+    fn fill_buf(&self) -> io::Result<&[u8]> {
+        Ok(&self.text.as_bytes()[self.pos..])
+    }
+
+    fn consume(&mut self, n: usize) {
+        let end = (self.pos + n).min(self.text.len());
+
+        for &byte in &self.text.as_bytes()[self.pos..end] {
+            if byte == b'\n' {
+                self.line += 1;
+                self.column = 1;
+            } else {
+                self.column += 1;
+            }
+        }
+
+        self.pos = end;
+    }
+
+    fn position(&self) -> (usize, usize) {
+        (self.line, self.column)
+    }
+
+    fn line_text(&self, line: usize) -> Option<&str> {
+        self.text.lines().nth(line.saturating_sub(1))
+    }
+}
 
 pub struct Parser<'a> {
-    reader: RefCell<BufReader<Box<dyn Read>>>,
+    reader: RefCell<Source>,
     pool: &'a StringPool,
     token: RefCell<Option<&'a str>>,
     delim: RefCell<Option<char>>,
+    last_position: Cell<(usize, usize)>,
+    source_name: String,
 }
 
 impl<'a> Parser<'a> {
-    pub fn new(reader: BufReader<Box<dyn Read>>, pool: &'a StringPool) -> Self {
+    pub fn new(
+        mut reader: BufReader<Box<dyn Read>>,
+        pool: &'a StringPool,
+    ) -> Result<Self, io::Error> {
+        let mut input = String::new();
+        reader.read_to_string(&mut input)?;
+
+        Ok(Self::from_source(Source::from_string(input), pool))
+    }
+
+    pub fn from_source(source: Source, pool: &'a StringPool) -> Self {
         Self {
-            reader: RefCell::new(reader),
+            reader: RefCell::new(source),
             pool,
             token: RefCell::new(None),
             delim: RefCell::new(None),
+            last_position: Cell::new((1, 1)),
+            source_name: "<input>".to_string(),
         }
+    }
+
+    /// Name used in error messages (usually the schema path).
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.source_name = name.into();
+        self
     }
 
     pub fn stage_clear(&self) {
@@ -47,7 +137,7 @@ impl<'a> Parser<'a> {
     }
 
     pub fn peek_delim(&self) -> Option<char> {
-        *self.delim.borrow_mut()
+        *self.delim.borrow()
     }
 
     pub fn stage_token(&self, max_size: usize) -> Result<&'a str, Box<dyn std::error::Error>> {
@@ -59,7 +149,9 @@ impl<'a> Parser<'a> {
 
     pub fn get_char(&self) -> Result<char, Box<dyn Error>> {
         let mut reader = self.reader.borrow_mut();
-        let (buffer, _) = skip_whitespace(&mut reader)?;
+        let (buffer, _, position) = skip_whitespace(&mut reader)?;
+
+        self.last_position.set(position);
 
         let byte = buffer[0];
         reader.consume(1);
@@ -101,7 +193,7 @@ impl<'a> Parser<'a> {
         let word;
 
         loop {
-            let (buffer, skipped) = skip_whitespace(&mut reader)?;
+            let (buffer, skipped, _) = skip_whitespace(&mut reader)?;
             if skipped > 0 && buf_len > 0 {
                 word = self.pool.push(str::from_utf8(&buf[..len])?);
                 byte = Some(' ');
@@ -122,7 +214,9 @@ impl<'a> Parser<'a> {
                 // consume, but error anyway, won't take a partial word
                 // from a longer word, so just expect to handle it
                 if len >= max_size {
-                    return Err(format!("Word exceeds {max_size} bytes").into());
+                    let position = reader.position();
+                    drop(reader);
+                    return Err(self.error_at(position, format!("Word exceeds {max_size} bytes")));
                 }
 
                 len += 1;
@@ -152,7 +246,10 @@ impl<'a> Parser<'a> {
         if char == target {
             Ok(())
         } else {
-            Err(format!("Expected '{}', found '{}'", target, char).into())
+            Err(self.error_at(
+                self.last_position.get(),
+                format!("Expected '{}', found '{}'", target, char),
+            ))
         }
     }
 
@@ -160,40 +257,78 @@ impl<'a> Parser<'a> {
         if self.token.borrow().is_none() {
             return Ok(());
         }
-        let mut reader = self.reader.borrow_mut();
-        let (buffer, skipped) = skip_whitespace(&mut reader)?;
+
+        let (position, found, skipped) = {
+            let mut reader = self.reader.borrow_mut();
+            let (buffer, skipped, position) = skip_whitespace(&mut reader)?;
+            (position, buffer[0] as char, skipped)
+        };
 
         if skipped > 0 {
             Ok(())
         } else {
-            Err(format!("Expected whitespace, found '{}'", buffer[0] as char).into())
+            Err(self.error_at(position, format!("Expected whitespace, found '{found}'")))
         }
     }
 
     pub fn expect_string(&self) -> Result<&'a str, Box<dyn Error>> {
         let quote = self.get_char()?;
-        let mut reader = self.reader.borrow_mut();
+        let position = self.last_position.get();
 
         match quote {
-            '\'' => parse_lit(&mut reader, self.pool),
-            '"' => parse_unesc(&mut reader, self.pool),
-            _ => Err(format!("Expected quote for string value, found {}", quote).into()),
+            '\'' => parse_lit(&mut self.reader.borrow_mut(), self.pool),
+            '"' => parse_unesc(&mut self.reader.borrow_mut(), self.pool),
+            _ => Err(self.error_at(
+                position,
+                format!("Expected quote for string value, found {quote}"),
+            )),
         }
     }
 
     pub fn expect_bool(&self) -> Result<bool, Box<dyn Error>> {
         let buf = &mut [0u8; 8];
+        let position = self.reader.borrow().position();
         let w = self.next_token_ephemeral(buf, 5, false)?;
 
         match w {
             "true" => Ok(true),
             "false" => Ok(false),
-            _ => Err("Expected boolean".into()),
+            _ => Err(self.error_at(position, "Expected boolean")),
         }
+    }
+
+    /// Format an error with the source line and a caret at `position`.
+    pub fn error_at(
+        &self,
+        (line, column): (usize, usize),
+        message: impl Into<String>,
+    ) -> Box<dyn Error> {
+        let reader = self.reader.borrow();
+        let line_text = reader.line_text(line).unwrap_or("");
+        let line_no = line.to_string();
+        let pad = " ".repeat(line_no.len());
+        let caret = format!("{}^", " ".repeat(column.saturating_sub(1)));
+
+        format!(
+            "{}: line {line}, column {column}\n {line} │ {line_text}\n {pad} │ {caret}\n{}",
+            self.source_name,
+            message.into()
+        )
+        .into()
+    }
+
+    /// Format an error at the current position.
+    pub fn error(&self, message: impl Into<String>) -> Box<dyn Error> {
+        self.error_at(self.reader.borrow().position(), message)
+    }
+
+    /// Return an error at the current position.
+    pub fn fail<T>(&self, message: impl Into<String>) -> Result<T, Box<dyn Error>> {
+        Err(self.error(message))
     }
 }
 
-fn skip_whitespace(reader: &mut BufReader<Box<dyn Read>>) -> io::Result<(&[u8], usize)> {
+fn skip_whitespace(reader: &mut Source) -> io::Result<(&[u8], usize, (usize, usize))> {
     let mut skipped = 0;
     let mut in_comment = false;
 
@@ -240,7 +375,8 @@ fn skip_whitespace(reader: &mut BufReader<Box<dyn Read>>) -> io::Result<(&[u8], 
             continue;
         }
 
-        return Ok((reader.fill_buf()?, skipped));
+        let position = reader.position();
+        return Ok((reader.fill_buf()?, skipped, position));
     }
 }
 
@@ -253,10 +389,7 @@ fn comment_end(buffer: &[u8]) -> usize {
 }
 
 // Changed: Added pool and overflows as separate arguments
-fn parse_lit<'a>(
-    reader: &mut BufReader<Box<dyn Read>>,
-    pool: &'a StringPool,
-) -> Result<&'a str, Box<dyn Error>> {
+fn parse_lit<'a>(reader: &mut Source, pool: &'a StringPool) -> Result<&'a str, Box<dyn Error>> {
     let mut ilubsm = [0u8; 1024];
     let mut len: usize = 0;
     let mut hold: Option<String> = None;
@@ -298,10 +431,7 @@ fn parse_lit<'a>(
 }
 
 // Changed: Added pool and overflows as separate arguments
-fn parse_unesc<'a>(
-    reader: &mut BufReader<Box<dyn Read>>,
-    pool: &'a StringPool,
-) -> Result<&'a str, Box<dyn Error>> {
+fn parse_unesc<'a>(reader: &mut Source, pool: &'a StringPool) -> Result<&'a str, Box<dyn Error>> {
     let mut ilubsm = [0u8; 1024];
     let mut len: usize = 0;
     let mut hold: Option<String> = None;

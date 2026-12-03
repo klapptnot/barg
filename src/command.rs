@@ -128,7 +128,7 @@ impl<'a> Command<'a> {
                     let name = parser.expect_string()?;
                     let sub = Command::new(Some(name)).parse(parser)?;
                     if self.commands.contains_key(name) {
-                        return Err(format!("Duplicated command: {name}").into());
+                        return parser.fail(format!("Duplicated command: {name}"));
                     }
                     self.commands.insert(name, sub);
                 }
@@ -138,7 +138,7 @@ impl<'a> Command<'a> {
                 }
                 "meta" => {
                     if self.meta.is_some() {
-                        return Err("Duplicated meta block".into());
+                        return parser.fail("Duplicated meta block");
                     }
                     let mut meta = Metablock::new();
                     if let Some(name) = meta.parse(parser)? {
@@ -152,7 +152,7 @@ impl<'a> Command<'a> {
                     let (name, ntype) = parse_type(parser)?;
 
                     if self.types.contains_key(name) {
-                        return Err(format!("Duplicated type: {}", name).into());
+                        return parser.fail(format!("Duplicated type: {}", name));
                     }
 
                     self.types.insert(name, ntype);
@@ -169,7 +169,7 @@ impl<'a> Command<'a> {
                         let label = switch.label.unwrap();
 
                         if self.switch.contains_key(label) {
-                            return Err(format!("Duplicated parameter: {label}").into());
+                            return parser.fail(format!("Duplicated parameter: {label}"));
                         }
                         self.switch.insert(label, switch);
                         continue;
@@ -179,13 +179,13 @@ impl<'a> Command<'a> {
                     let label = param.label.unwrap();
 
                     if self.options.contains_key(label) {
-                        return Err(format!("Duplicated parameter: {label}").into());
+                        return parser.fail(format!("Duplicated parameter: {label}"));
                     }
 
                     self.options.insert(label, param);
                 }
                 _ => {
-                    return Err(format!("Unknown keyword: {}", word).into());
+                    return parser.fail(format!("Unknown keyword: {}", word));
                 }
             }
         }
@@ -248,7 +248,7 @@ impl<'a> Metablock<'a> {
                     self.spare_args_var = Some(parser.expect_string()?);
                 }
                 _ => {
-                    return Err(format!("Unknown meta key: {}", key).into());
+                    return parser.fail(format!("Unknown meta key: {}", key));
                 }
             }
         }
@@ -271,7 +271,7 @@ impl<'a> Parameter<'a> {
 
         self.long = if delim == '/' {
             if flag.len() > 1 {
-                return Err("Short flag cannot be longer than a single character".into());
+                return parser.fail("Short flag cannot be longer than a single character");
             }
             self.short = flag.chars().next();
 
@@ -285,7 +285,7 @@ impl<'a> Parameter<'a> {
 
         parser.expect(':')?;
         let type_word = parser.next_token(16)?;
-        self.r#type = Some(map_value_type(type_word)?);
+        self.r#type = Some(map_value_type(type_word).map_err(|e| parser.error(e))?);
 
         if !self.required && self.r#type != Some(ValueType::Flag) {
             self.def = Some(parser.expect_string()?);
@@ -320,7 +320,7 @@ impl ParamShape {
 
             if delim == '*' {
                 let word = parser.next_token(16)?;
-                let kind = map_value_type(word)?;
+                let kind = map_value_type(word).map_err(|e| parser.error(e))?;
                 self.variaditic = kind;
 
                 if !fixed_args.is_empty() {
@@ -331,7 +331,7 @@ impl ParamShape {
             }
 
             parser.expect_whitespace()?;
-            fixed_args.push(map_value_type(word)?);
+            fixed_args.push(map_value_type(word).map_err(|e| parser.error(e))?);
         }
     }
 }
@@ -375,7 +375,7 @@ impl<'a> SwitchGroup<'a> {
 
             arg.long = if d == '/' {
                 if flag.len() > 1 {
-                    return Err("Short flag cannot be longer than a single character".into());
+                    return parser.fail("Short flag cannot be longer than a single character");
                 }
                 arg.short = flag.chars().next();
 
@@ -460,7 +460,7 @@ pub fn parse_type<'a>(parser: &'a Parser) -> Result<(&'a str, TypeDef<'a>), Box<
                     ']' => break,
                     ' ' => parser.expect(',')?,
                     _ => {
-                        return Err(format!("Expected ',' or ']', found '{}'", delim).into());
+                        return parser.fail(format!("Expected ',' or ']', found '{}'", delim));
                     }
                 }
             }
@@ -469,21 +469,21 @@ pub fn parse_type<'a>(parser: &'a Parser) -> Result<(&'a str, TypeDef<'a>), Box<
         }
 
         _ => {
-            return Err(format!("Expected '=' or ':', found '{}'", delim).into());
+            return parser.fail(format!("Expected '=' or ':', found '{}'", delim));
         }
     };
 
     Ok((name, ty))
 }
 
-fn map_value_type(raw: &str) -> Result<ValueType, Box<dyn Error>> {
+fn map_value_type(raw: &str) -> Result<ValueType, String> {
     match raw {
         "str" => Ok(ValueType::Str),
         "int" => Ok(ValueType::Int),
         "path" => Ok(ValueType::Path),
         "pid" => Ok(ValueType::Pid),
         "flag" => Ok(ValueType::Flag),
-        _ => Err(format!("Unknown type: {raw}",).into()),
+        _ => Err(format!("Unknown type: {raw}")),
     }
 }
 
@@ -508,7 +508,7 @@ mod tests {
             capacity,
             Box::new(Cursor::new(spec.as_bytes().to_vec())) as Box<dyn Read>,
         );
-        let parser = Parser::new(reader, &pool);
+        let parser = Parser::new(reader, &pool).unwrap();
         let command = Command::new(None).parse(&parser).unwrap();
         f(&command)
     }

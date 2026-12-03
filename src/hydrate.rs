@@ -226,7 +226,7 @@ mod tests {
         let pool = StringPool::new(1024);
         let reader =
             BufReader::new(Box::new(Cursor::new(spec.as_bytes().to_vec())) as Box<dyn Read>);
-        let parser = Parser::new(reader, &pool);
+        let parser = Parser::new(reader, &pool).unwrap();
         let command = Command::new(None).parse(&parser).unwrap();
         f(&command)
     }

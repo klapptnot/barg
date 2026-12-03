@@ -4,11 +4,12 @@ use barg::emitter::{Format, emit};
 use barg::help::{HelpConfig, missing_subcommand_error, render_help};
 use barg::help_spec::{HelpSpec, ShapeSpec, SubcommandSpec};
 use barg::hydrate::hydrate;
-use barg::parser::Parser;
+use barg::parser::{Parser, Source};
 use barg::types::StringPool;
+use memmap2::Mmap;
 use std::env;
 use std::fs::File;
-use std::io::{self, BufReader, Read};
+use std::io::{self, Read};
 use std::process::ExitCode;
 
 enum Mode {
@@ -68,15 +69,24 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let spec_path = &args[spec_index];
     let user_args = &args[spec_index + 1..];
 
-    let input_fd: Box<dyn Read> = if spec_path != "-" {
-        Box::new(File::open(spec_path)?)
+    let source_name = if spec_path == "-" {
+        "<stdin>"
     } else {
-        Box::new(io::stdin())
+        spec_path.as_str()
     };
 
-    let reader = BufReader::new(input_fd);
+    let source = if spec_path == "-" {
+        let mut input = String::new();
+        io::stdin().read_to_string(&mut input)?;
+        Source::from_string(input)
+    } else {
+        let file = File::open(spec_path)?;
+        let mmap = unsafe { Mmap::map(&file)? };
+        Source::from_mmap(mmap)?
+    };
+
     let pool = StringPool::new(1 * 1024);
-    let parser = Parser::new(reader, &pool);
+    let parser = Parser::from_source(source, &pool).with_name(source_name);
     let command = Command::new(None).parse(&parser)?;
 
     // The help renderer only needs the flat `HelpSpec`, not the AST. A compiled
