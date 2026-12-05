@@ -6,7 +6,7 @@ use std::error::Error;
 pub struct Command<'a> {
     pub name: &'a str,
     pub meta: Option<Metablock<'a>>,
-    pub shape: ParamShape,
+    pub shape: ParamShape<'a>,
     pub commands: HashMap<&'a str, Command<'a>>,
     pub options: HashMap<&'a str, Parameter<'a>>,
     pub switch: HashMap<&'a str, SwitchGroup<'a>>,
@@ -39,6 +39,8 @@ pub struct Parameter<'a> {
     pub long: Option<&'a str>,
     pub label: Option<&'a str>,
     pub r#type: Option<ValueType>,
+    /// Name of a custom `def` type, when `:typename` is not a built-in.
+    pub type_ref: Option<&'a str>,
     pub required: bool,
     pub def: Option<&'a str>,
     pub desc: Option<&'a str>,
@@ -62,14 +64,14 @@ pub struct SwitchArg<'a> {
 }
 
 #[derive(Debug)]
-pub struct ParamShape {
-    pub fixed: Option<Vec<ValueType>>,
-    pub variaditic: ValueType,
+pub struct ParamShape<'a> {
+    pub fixed: Option<Vec<&'a str>>,
+    pub variaditic: &'a str,
     /// Whether a `shape:` declaration was actually present.
     pub declared: bool,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone, Copy)]
 pub enum ValueType {
     Str,
     Int,
@@ -91,10 +93,9 @@ impl ValueType {
 }
 
 #[derive(Debug, PartialEq)]
-pub enum TypeDef<'a> {
-    Enum(Vec<&'a str>),
-    Regex { regex: &'a str, transform: &'a str },
-    Range { min: i64, max: i64 },
+pub struct TypeDef<'a> {
+    pub kind: &'a str,
+    pub args: Vec<&'a str>,
 }
 
 impl<'a> Command<'a> {
@@ -285,7 +286,14 @@ impl<'a> Parameter<'a> {
 
         parser.expect(':')?;
         let type_word = parser.next_token(16)?;
-        self.r#type = Some(map_value_type(type_word).map_err(|e| parser.error(e))?);
+
+        match map_value_type(type_word) {
+            Ok(value_type) => self.r#type = Some(value_type),
+            Err(_) => {
+                self.type_ref = Some(type_word);
+                self.r#type = Some(ValueType::Str);
+            }
+        }
 
         if !self.required && self.r#type != Some(ValueType::Flag) {
             self.def = Some(parser.expect_string()?);
@@ -301,16 +309,16 @@ impl<'a> Parameter<'a> {
     }
 }
 
-impl ParamShape {
+impl<'a> ParamShape<'a> {
     pub fn new() -> Self {
         Self {
             fixed: None,
-            variaditic: ValueType::Str,
+            variaditic: "str",
             declared: false,
         }
     }
 
-    pub fn parse(&mut self, parser: &Parser) -> Result<(), Box<dyn Error>> {
+    pub fn parse(&mut self, parser: &'a Parser) -> Result<(), Box<dyn Error>> {
         self.declared = true;
         let mut fixed_args = Vec::new();
 
@@ -320,8 +328,7 @@ impl ParamShape {
 
             if delim == '*' {
                 let word = parser.next_token(16)?;
-                let kind = map_value_type(word).map_err(|e| parser.error(e))?;
-                self.variaditic = kind;
+                self.variaditic = word;
 
                 if !fixed_args.is_empty() {
                     self.fixed = Some(fixed_args)
@@ -331,7 +338,7 @@ impl ParamShape {
             }
 
             parser.expect_whitespace()?;
-            fixed_args.push(map_value_type(word).map_err(|e| parser.error(e))?);
+            fixed_args.push(word);
         }
     }
 }
@@ -415,14 +422,37 @@ pub fn parse_type<'a>(parser: &'a Parser) -> Result<(&'a str, TypeDef<'a>), Box<
                 "range" => {
                     parser.expect_whitespace()?;
 
-                    let min = parser.next_token(32)?.parse::<i64>()?;
+                    let min = parser.next_token(32)?;
 
                     parser.expect('.')?;
                     parser.expect('.')?;
 
-                    let max = parser.next_token(32)?.parse::<i64>()?;
+                    let max = parser.next_token(32)?;
 
-                    TypeDef::Range { min, max }
+                    TypeDef {
+                        kind: "range",
+                        args: vec![min, max],
+                    }
+                }
+
+                "files" | "folder" => {
+                    parser.expect_whitespace()?;
+                    let must_exist = parser.next_token(16)?;
+
+                    TypeDef {
+                        kind: word,
+                        args: vec![must_exist],
+                    }
+                }
+
+                "git" | "path" => {
+                    parser.expect_whitespace()?;
+                    let sub = parser.next_token(32)?;
+
+                    TypeDef {
+                        kind: word,
+                        args: vec![sub],
+                    }
                 }
 
                 _ => {
@@ -435,7 +465,10 @@ pub fn parse_type<'a>(parser: &'a Parser) -> Result<(&'a str, TypeDef<'a>), Box<
 
                     let transform = parser.expect_string()?;
 
-                    TypeDef::Regex { regex, transform }
+                    TypeDef {
+                        kind: "regex",
+                        args: vec![regex, transform],
+                    }
                 }
             }
         }
@@ -465,7 +498,10 @@ pub fn parse_type<'a>(parser: &'a Parser) -> Result<(&'a str, TypeDef<'a>), Box<
                 }
             }
 
-            TypeDef::Enum(values)
+            TypeDef {
+                kind: "enum",
+                args: values,
+            }
         }
 
         _ => {

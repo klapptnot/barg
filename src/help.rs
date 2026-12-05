@@ -402,7 +402,7 @@ fn render_shape(shape: &Option<ShapeSpec>) -> String {
     }
 
     if let Some(variadic) = &shape.variadic {
-        out.push_str(&format!(" *{variadic}"));
+        out.push_str(&format!(" ...{variadic}"));
     }
 
     out

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
-use crate::command::{Command, ValueType};
+use crate::command::{Command, Parameter, ValueType};
 use crate::emitter::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +13,8 @@ pub enum HydrateError {
     MissingRequired(String),
     MissingValue(String),
     UnknownFlag(String),
+    UnknownType(String),
+    Type(String),
 }
 
 impl fmt::Display for HydrateError {
@@ -21,6 +23,8 @@ impl fmt::Display for HydrateError {
             HydrateError::MissingRequired(name) => write!(f, "missing required argument: {name}"),
             HydrateError::MissingValue(name) => write!(f, "missing value for: {name}"),
             HydrateError::UnknownFlag(flag) => write!(f, "unknown flag: {flag}"),
+            HydrateError::UnknownType(name) => write!(f, "unknown type: {name}"),
+            HydrateError::Type(message) => write!(f, "{message}"),
         }
     }
 }
@@ -36,10 +40,10 @@ pub fn hydrate(
 
     let chain = resolve_subcommands(command, argv);
 
-    hydrate_options(command, argv, &mut result, &mut used)?;
+    hydrate_options(command, command, argv, &mut result, &mut used)?;
     for (index, subcommand) in &chain {
         used[*index] = true;
-        hydrate_options(subcommand, argv, &mut result, &mut used)?;
+        hydrate_options(subcommand, command, argv, &mut result, &mut used)?;
     }
 
     let mut path = vec![command.name.to_string()];
@@ -77,6 +81,7 @@ pub fn hydrate(
 
 fn hydrate_options(
     command: &Command<'_>,
+    root: &Command<'_>,
     argv: &[String],
     result: &mut BTreeMap<String, Value>,
     used: &mut [bool],
@@ -100,16 +105,19 @@ fn hydrate_options(
                         .map(|value_index| argv[value_index].clone())
                         .ok_or_else(|| HydrateError::MissingValue(label.to_string()))?;
 
+                    let value = validate_value(command, root, param, label, value)?;
                     result.insert(label.to_string(), Value::Scalar(value));
                 }
             }
             Some(FlagMatch::Inline(index, value)) => {
                 used[index] = true;
+                let value = validate_value(command, root, param, label, value)?;
                 result.insert(label.to_string(), Value::Scalar(value));
             }
             None => {
                 if let Some(default) = param.def {
-                    result.insert(label.to_string(), Value::Scalar(default.to_string()));
+                    let value = validate_value(command, root, param, label, default.to_string())?;
+                    result.insert(label.to_string(), Value::Scalar(value));
                 } else if param.required {
                     return Err(HydrateError::MissingRequired(label.to_string()));
                 } else if param.r#type == Some(ValueType::Flag) {
@@ -146,6 +154,30 @@ fn hydrate_options(
     }
 
     Ok(())
+}
+
+fn validate_value(
+    command: &Command<'_>,
+    root: &Command<'_>,
+    param: &Parameter<'_>,
+    label: &str,
+    value: String,
+) -> Result<String, HydrateError> {
+    let Some(type_ref) = param.type_ref else {
+        return Ok(value);
+    };
+
+    let type_def = command
+        .types
+        .get(type_ref)
+        .or_else(|| root.types.get(type_ref))
+        .ok_or_else(|| HydrateError::UnknownType(type_ref.to_string()))?;
+
+    match crate::validate::validate(type_def, &value) {
+        Ok(Some(transformed)) => Ok(transformed),
+        Ok(None) => Ok(value),
+        Err(error) => Err(HydrateError::Type(format!("{label}: {error}"))),
+    }
 }
 
 enum FlagMatch {
@@ -330,6 +362,27 @@ mod tests {
                     Err(HydrateError::MissingValue { .. })
                 ));
             }
+        });
+    }
+
+    #[test]
+    fn validates_custom_types() {
+        let spec = r#"{
+            meta { name: "demo" }
+            def quality: range 70..100
+            let q/quality :quality "80" => QUALITY "Quality"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let argv = vec!["--quality".to_string(), "85".to_string()];
+            let result = hydrate(command, &argv).unwrap();
+            assert_eq!(
+                result.get("QUALITY"),
+                Some(&Value::Scalar("85".to_string()))
+            );
+
+            let argv = vec!["--quality".to_string(), "200".to_string()];
+            assert!(hydrate(command, &argv).is_err());
         });
     }
 

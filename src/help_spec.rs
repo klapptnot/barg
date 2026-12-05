@@ -93,12 +93,14 @@ impl HelpSpec {
             .map(|param| OptionSpec {
                 short: param.short,
                 long: param.long.map(str::to_string),
-                type_name: param
-                    .r#type
-                    .as_ref()
-                    .map(|value_type| value_type.as_str())
-                    .unwrap_or("str")
-                    .to_string(),
+                type_name: param.type_ref.map(str::to_string).unwrap_or_else(|| {
+                    param
+                        .r#type
+                        .as_ref()
+                        .map(|value_type| value_type.as_str())
+                        .unwrap_or("str")
+                        .to_string()
+                }),
                 required: param.required,
                 default: param.def.map(str::to_string),
                 desc: param.desc.map(str::to_string),
@@ -139,14 +141,9 @@ impl HelpSpec {
                         .shape
                         .fixed
                         .as_ref()
-                        .map(|fixed| {
-                            fixed
-                                .iter()
-                                .map(|value_type| value_type.as_str().to_string())
-                                .collect()
-                        })
+                        .map(|fixed| fixed.iter().map(|name| name.to_string()).collect())
                         .unwrap_or_default(),
-                    variadic: Some(command.shape.variaditic.as_str().to_string()),
+                    variadic: Some(command.shape.variaditic.to_string()),
                 })
             } else {
                 None
