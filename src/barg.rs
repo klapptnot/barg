@@ -3,8 +3,6 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
-use crate::types::StringPool;
-
 const MAGIC_BYTES: u32 = 0x67726162;
 const EXPECTED_HEADER_SIZE: u32 = 40;
 const BIN_FORMAT_VERSION: u64 = 1;
@@ -150,7 +148,7 @@ pub fn load_mmap(path: impl AsRef<Path>) -> Result<MmappedFileSpec<'static>, io:
 
 pub fn write<P: AsRef<Path>>(
     path: P,
-    strings: &StringPool,
+    strings: &[u8],
     data: Option<&[u8]>,
     bytecode: &[u8],
     help: Option<&[u8]>,
@@ -161,7 +159,7 @@ pub fn write<P: AsRef<Path>>(
     let mut a: u32 = 1;
     let mut b: u32 = 0;
 
-    let string_bytes = strings.as_bytes();
+    let string_bytes = strings;
     let data_bytes = data.unwrap_or(&[]);
     let help_bytes = help.unwrap_or(&[]);
 
@@ -183,7 +181,7 @@ pub fn write<P: AsRef<Path>>(
     write_and_hash(&(bytecode.len() as u64).to_le_bytes(), &mut writer)?;
     write_and_hash(&(help_bytes.len() as u64).to_le_bytes(), &mut writer)?;
 
-    write_and_hash(&string_bytes, &mut writer)?;
+    write_and_hash(string_bytes, &mut writer)?;
     write_and_hash(data_bytes, &mut writer)?;
     write_and_hash(bytecode, &mut writer)?;
     write_and_hash(help_bytes, &mut writer)?;
@@ -198,6 +196,7 @@ pub fn write<P: AsRef<Path>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::StringPool;
 
     fn temp_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("barg-{name}-{}.bin", std::process::id()))
@@ -214,7 +213,7 @@ mod tests {
         let help = b"help-spec-bytes";
         let path = temp_path("all-sections");
 
-        write(&path, &pool, Some(&data), &bytecode, Some(help)).unwrap();
+        write(&path, &pool.as_bytes(), Some(&data), &bytecode, Some(help)).unwrap();
         let loaded = load_mmap(&path).unwrap();
 
         assert_eq!(loaded.strings, "forgebuild");
@@ -232,7 +231,7 @@ mod tests {
 
         let path = temp_path("no-help");
 
-        write(&path, &pool, None, &[], None).unwrap();
+        write(&path, &pool.as_bytes(), None, &[], None).unwrap();
         let loaded = load_mmap(&path).unwrap();
 
         assert_eq!(loaded.strings, "x");
@@ -259,7 +258,7 @@ mod tests {
         let pool = StringPool::new(64);
         let path = temp_path("help-spec");
 
-        write(&path, &pool, None, &[], Some(&encoded)).unwrap();
+        write(&path, &pool.as_bytes(), None, &[], Some(&encoded)).unwrap();
         let loaded = load_mmap(&path).unwrap();
         let decoded = HelpSpec::decode(loaded.help.unwrap()).unwrap();
 
@@ -274,7 +273,7 @@ mod tests {
         pool.push("x");
 
         let path = temp_path("corrupt");
-        write(&path, &pool, None, &[], None).unwrap();
+        write(&path, &pool.as_bytes(), None, &[], None).unwrap();
 
         let mut bytes = std::fs::read(&path).unwrap();
         let last = bytes.len() - 1;
