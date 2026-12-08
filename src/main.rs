@@ -283,6 +283,7 @@ fn cli_help_spec() -> HelpSpec {
         shape: Some(ShapeSpec {
             fixed: vec![],
             variadic: Some("args".to_string()),
+            ..Default::default()
         }),
         help_enabled: false,
         subcommand_required: true,
@@ -296,6 +297,7 @@ fn cli_help_spec() -> HelpSpec {
                     shape: Some(ShapeSpec {
                         fixed: vec!["file".to_string()],
                         variadic: Some("cmd".to_string()),
+                        ..Default::default()
                     }),
                     epilog: Some(
                         "{acc}Examples{r}:\n  {cmd}barg{r} run:json spec.barg build --release\n  {cmd}barg{r} run:bash3 spec.barg deploy --github --token \"$TOKEN\"\n  {cmd}barg{r} run:python3 spec.barg build --jobs 8"
@@ -311,6 +313,7 @@ fn cli_help_spec() -> HelpSpec {
                     shape: Some(ShapeSpec {
                         fixed: vec!["file".to_string()],
                         variadic: Some("cmd".to_string()),
+                        ..Default::default()
                     }),
                     epilog: Some(
                         "{acc}Examples{r}:\n  {cmd}barg{r} comp:tsv spec.barg build --\n  {cmd}barg{r} comp:nu spec.barg"
@@ -326,6 +329,7 @@ fn cli_help_spec() -> HelpSpec {
                     shape: Some(ShapeSpec {
                         fixed: vec!["file".to_string(), "output".to_string()],
                         variadic: None,
+                        ..Default::default()
                     }),
                     epilog: Some(
                         "{acc}Examples{r}:\n  {cmd}barg{r} compile spec.barg spec.bin"
@@ -343,6 +347,7 @@ fn cli_help_spec() -> HelpSpec {
                     shape: Some(ShapeSpec {
                         fixed: vec!["file".to_string()],
                         variadic: Some("cmd".to_string()),
+                        ..Default::default()
                     }),
                     epilog: Some(
                         "{acc}Examples{r}:\n  {cmd}barg{r} exec:json spec.bin build --release"

@@ -44,7 +44,10 @@ impl Error for RegexError {}
 enum Node {
     Char(char),
     Any,
-    Set { ranges: Vec<(char, char)>, neg: bool },
+    Set {
+        ranges: Vec<(char, char)>,
+        neg: bool,
+    },
     Bol,
     Eol,
     Cat(Vec<Node>),
@@ -58,7 +61,10 @@ enum Node {
 enum Inst {
     Char(char),
     Any,
-    Set { ranges: Vec<(char, char)>, neg: bool },
+    Set {
+        ranges: Vec<(char, char)>,
+        neg: bool,
+    },
     Bol,
     Eol,
     Split(usize, usize),
@@ -394,16 +400,10 @@ impl Parser {
 fn short_class(c: char) -> Option<(Vec<(char, char)>, bool)> {
     match c {
         'd' => Some((vec![('0', '9')], false)),
-        'w' => Some((
-            vec![('0', '9'), ('A', 'Z'), ('a', 'z'), ('_', '_')],
-            false,
-        )),
+        'w' => Some((vec![('0', '9'), ('A', 'Z'), ('a', 'z'), ('_', '_')], false)),
         's' => Some((vec![(' ', ' '), ('\t', '\r')], false)),
         'D' => Some((vec![('0', '9')], true)),
-        'W' => Some((
-            vec![('0', '9'), ('A', 'Z'), ('a', 'z'), ('_', '_')],
-            true,
-        )),
+        'W' => Some((vec![('0', '9'), ('A', 'Z'), ('a', 'z'), ('_', '_')], true)),
         'S' => Some((vec![(' ', ' '), ('\t', '\r')], true)),
         _ => None,
     }

@@ -1,11 +1,11 @@
 //! Turn a parsed command line into a result map keyed by the `=> NAME`
 //! labels from the schema.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt;
 
-use crate::command::{Command, Parameter, ValueType};
+use crate::command::{Command, Parameter, TypeDef, ValueType};
 use crate::emitter::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,10 +40,19 @@ pub fn hydrate(
 
     let chain = resolve_subcommands(command, argv);
 
-    hydrate_options(command, command, argv, &mut result, &mut used)?;
+    let mut types: HashMap<&str, TypeDef<'_>> = command
+        .types
+        .iter()
+        .map(|(name, type_def)| (*name, type_def.clone()))
+        .collect();
+
+    hydrate_options(command, &types, argv, &mut result, &mut used)?;
     for (index, subcommand) in &chain {
         used[*index] = true;
-        hydrate_options(subcommand, command, argv, &mut result, &mut used)?;
+        for (name, type_def) in &subcommand.types {
+            types.insert(name, type_def.clone());
+        }
+        hydrate_options(subcommand, &types, argv, &mut result, &mut used)?;
     }
 
     let mut path = vec![command.name.to_string()];
@@ -81,7 +90,7 @@ pub fn hydrate(
 
 fn hydrate_options(
     command: &Command<'_>,
-    root: &Command<'_>,
+    types: &HashMap<&str, TypeDef<'_>>,
     argv: &[String],
     result: &mut BTreeMap<String, Value>,
     used: &mut [bool],
@@ -105,18 +114,18 @@ fn hydrate_options(
                         .map(|value_index| argv[value_index].clone())
                         .ok_or_else(|| HydrateError::MissingValue(label.to_string()))?;
 
-                    let value = validate_value(command, root, param, label, value)?;
+                    let value = validate_value(types, param, label, value)?;
                     result.insert(label.to_string(), Value::Scalar(value));
                 }
             }
             Some(FlagMatch::Inline(index, value)) => {
                 used[index] = true;
-                let value = validate_value(command, root, param, label, value)?;
+                let value = validate_value(types, param, label, value)?;
                 result.insert(label.to_string(), Value::Scalar(value));
             }
             None => {
                 if let Some(default) = param.def {
-                    let value = validate_value(command, root, param, label, default.to_string())?;
+                    let value = validate_value(types, param, label, default.to_string())?;
                     result.insert(label.to_string(), Value::Scalar(value));
                 } else if param.required {
                     return Err(HydrateError::MissingRequired(label.to_string()));
@@ -157,8 +166,7 @@ fn hydrate_options(
 }
 
 fn validate_value(
-    command: &Command<'_>,
-    root: &Command<'_>,
+    types: &HashMap<&str, TypeDef<'_>>,
     param: &Parameter<'_>,
     label: &str,
     value: String,
@@ -167,10 +175,8 @@ fn validate_value(
         return Ok(value);
     };
 
-    let type_def = command
-        .types
+    let type_def = types
         .get(type_ref)
-        .or_else(|| root.types.get(type_ref))
         .ok_or_else(|| HydrateError::UnknownType(type_ref.to_string()))?;
 
     match crate::validate::validate(type_def, &value) {

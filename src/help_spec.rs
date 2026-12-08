@@ -6,10 +6,11 @@
 //! [`HelpSpec::from_command`] at compile time, then [`HelpSpec::encode`] it
 //! into the binary and [`HelpSpec::decode`] it at runtime.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 
-use crate::command::Command;
+use crate::command::{Command, TypeDef};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HelpSpec {
@@ -29,6 +30,10 @@ pub struct HelpSpec {
 pub struct ShapeSpec {
     pub fixed: Vec<String>,
     pub variadic: Option<String>,
+    /// Enum values for each fixed positional type (empty when not an enum).
+    pub fixed_values: Vec<Vec<String>>,
+    /// Enum values for the variadic positional type (empty when not an enum).
+    pub variadic_values: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +80,18 @@ pub struct SwitchArgSpec {
 impl HelpSpec {
     /// Flatten a parsed `Command` tree into a serializable help model.
     pub fn from_command(command: &Command<'_>) -> Self {
+        Self::from_command_with_types(command, &HashMap::new())
+    }
+
+    fn from_command_with_types(
+        command: &Command<'_>,
+        inherited: &HashMap<&str, TypeDef<'_>>,
+    ) -> Self {
+        let mut types: HashMap<&str, TypeDef<'_>> = inherited.clone();
+        for (name, type_def) in &command.types {
+            types.insert(name, type_def.clone());
+        }
+
         let meta = command.meta.as_ref();
 
         let mut subcommands: Vec<SubcommandSpec> = command
@@ -82,7 +99,7 @@ impl HelpSpec {
             .iter()
             .map(|(name, sub)| SubcommandSpec {
                 name: (*name).to_string(),
-                help: HelpSpec::from_command(sub),
+                help: HelpSpec::from_command_with_types(sub, &types),
             })
             .collect();
         subcommands.sort_by(|a, b| a.name.cmp(&b.name));
@@ -104,7 +121,20 @@ impl HelpSpec {
                 required: param.required,
                 default: param.def.map(str::to_string),
                 desc: param.desc.map(str::to_string),
-                value_completion: ValueCompletion::None,
+                value_completion: param
+                    .type_ref
+                    .and_then(|name| types.get(name))
+                    .filter(|type_def| type_def.kind == "enum")
+                    .map(|type_def| {
+                        ValueCompletion::Values(
+                            type_def
+                                .args
+                                .iter()
+                                .map(|value| value.to_string())
+                                .collect(),
+                        )
+                    })
+                    .unwrap_or(ValueCompletion::None),
             })
             .collect();
         options.sort_by_cached_key(option_sort_key);
@@ -136,14 +166,26 @@ impl HelpSpec {
             show_defaults: meta.map(|meta| meta.show_defaults).unwrap_or(false),
             epilog: meta.and_then(|meta| meta.epilog).map(str::to_string),
             shape: if command.shape.declared {
+                let fixed: Vec<String> = command
+                    .shape
+                    .fixed
+                    .as_ref()
+                    .map(|fixed| fixed.iter().map(|name| name.to_string()).collect())
+                    .unwrap_or_default();
+                let fixed_values: Vec<Vec<String>> = command
+                    .shape
+                    .fixed
+                    .as_ref()
+                    .map(|fixed| fixed.iter().map(|name| enum_values(&types, name)).collect())
+                    .unwrap_or_default();
+                let variadic = command.shape.variaditic.to_string();
+                let variadic_values = enum_values(&types, &variadic);
+
                 Some(ShapeSpec {
-                    fixed: command
-                        .shape
-                        .fixed
-                        .as_ref()
-                        .map(|fixed| fixed.iter().map(|name| name.to_string()).collect())
-                        .unwrap_or_default(),
-                    variadic: Some(command.shape.variaditic.to_string()),
+                    fixed,
+                    variadic: Some(variadic),
+                    fixed_values,
+                    variadic_values,
                 })
             } else {
                 None
@@ -189,6 +231,19 @@ impl HelpSpec {
                     encoder.string(fixed);
                 }
                 encoder.opt_string(shape.variadic.as_deref());
+
+                encoder.u32(shape.fixed_values.len() as u32);
+                for values in &shape.fixed_values {
+                    encoder.u32(values.len() as u32);
+                    for value in values {
+                        encoder.string(value);
+                    }
+                }
+
+                encoder.u32(shape.variadic_values.len() as u32);
+                for value in &shape.variadic_values {
+                    encoder.string(value);
+                }
             }
             None => encoder.u8(0),
         }
@@ -242,7 +297,30 @@ impl HelpSpec {
                     fixed.push(decoder.string()?);
                 }
                 let variadic = decoder.opt_string()?;
-                Some(ShapeSpec { fixed, variadic })
+
+                let fixed_values_count = decoder.u32()? as usize;
+                let mut fixed_values = Vec::with_capacity(fixed_values_count);
+                for _ in 0..fixed_values_count {
+                    let value_count = decoder.u32()? as usize;
+                    let mut values = Vec::with_capacity(value_count);
+                    for _ in 0..value_count {
+                        values.push(decoder.string()?);
+                    }
+                    fixed_values.push(values);
+                }
+
+                let variadic_values_count = decoder.u32()? as usize;
+                let mut variadic_values = Vec::with_capacity(variadic_values_count);
+                for _ in 0..variadic_values_count {
+                    variadic_values.push(decoder.string()?);
+                }
+
+                Some(ShapeSpec {
+                    fixed,
+                    variadic,
+                    fixed_values,
+                    variadic_values,
+                })
             }
             other => return Err(HelpSpecError::InvalidShape(other)),
         };
@@ -300,6 +378,17 @@ impl HelpSpec {
             options,
             switches,
         })
+    }
+}
+
+fn enum_values(types: &HashMap<&str, TypeDef<'_>>, name: &str) -> Vec<String> {
+    match types.get(name) {
+        Some(type_def) if type_def.kind == "enum" => type_def
+            .args
+            .iter()
+            .map(|value| value.to_string())
+            .collect(),
+        _ => Vec::new(),
     }
 }
 

@@ -9,7 +9,7 @@
   }
 
   def size: "(\d+)x(\d+)" -> "({1}, {2})"
-  def types = ["jpeg", "png"]
+  def types: enum ["jpeg", "png"]
   def quality: range 70..100
 
   shape: int *str

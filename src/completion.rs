@@ -110,17 +110,25 @@ pub fn complete(root: &HelpSpec, args: &[String]) -> Vec<Completion> {
     let mut spec = root;
     let mut selected_subcommand = false;
     let mut seen_flag = false;
+    let mut positional_count = 0;
+    let mut in_subcommands = true;
+
     for arg in args.iter().take(args.len().saturating_sub(1)) {
         if arg.starts_with('-') {
             seen_flag = true;
             break;
         }
-        if let Some(subcommand) = spec.subcommands.iter().find(|sub| sub.name == *arg) {
-            spec = &subcommand.help;
-            selected_subcommand = true;
-        } else {
-            break;
+
+        if in_subcommands {
+            if let Some(subcommand) = spec.subcommands.iter().find(|sub| sub.name == *arg) {
+                spec = &subcommand.help;
+                selected_subcommand = true;
+                continue;
+            }
+            in_subcommands = false;
         }
+
+        positional_count += 1;
     }
 
     // A value is expected: complete it, or return nothing (the fixed behavior).
@@ -131,7 +139,8 @@ pub fn complete(root: &HelpSpec, args: &[String]) -> Vec<Completion> {
     }
 
     // Command position: suggest subcommands only before any flag is seen.
-    if !seen_flag && !spec.subcommands.is_empty() && !curr.starts_with('-') {
+    if !seen_flag && positional_count == 0 && !spec.subcommands.is_empty() && !curr.starts_with('-')
+    {
         return spec
             .subcommands
             .iter()
@@ -150,6 +159,13 @@ pub fn complete(root: &HelpSpec, args: &[String]) -> Vec<Completion> {
             return help_completions(curr);
         }
         return Vec::new();
+    }
+
+    // Positional shape: suggest enum values for the current positional.
+    if !curr.starts_with('-') {
+        if let Some(completions) = complete_shape(spec, positional_count, curr) {
+            return completions;
+        }
     }
 
     let show_defaults = spec.show_defaults || root.show_defaults;
@@ -220,6 +236,38 @@ pub fn complete(root: &HelpSpec, args: &[String]) -> Vec<Completion> {
 
     long_opts.extend(short_opts);
     long_opts
+}
+
+fn complete_shape(spec: &HelpSpec, position: usize, curr: &str) -> Option<Vec<Completion>> {
+    let shape = spec.shape.as_ref()?;
+
+    let (type_name, values) = if position < shape.fixed.len() {
+        (
+            shape.fixed[position].as_str(),
+            shape.fixed_values.get(position)?,
+        )
+    } else {
+        (shape.variadic.as_ref()?.as_str(), &shape.variadic_values)
+    };
+
+    if values.is_empty() {
+        return None;
+    }
+
+    let curr = curr.to_lowercase();
+
+    Some(
+        values
+            .iter()
+            .filter(|value| value.to_lowercase().starts_with(&curr))
+            .map(|value| Completion {
+                value: value.clone(),
+                kind: CompletionKind::Value,
+                type_label: "*set".to_string(),
+                description: format!("value for {type_name}"),
+            })
+            .collect(),
+    )
 }
 
 fn find_option<'a>(spec: &'a HelpSpec, root: &'a HelpSpec, prev: &str) -> Option<&'a OptionSpec> {
@@ -462,6 +510,19 @@ mod tests {
         }
     }
 
+    fn with_parsed<R>(spec: &str, f: impl FnOnce(&crate::command::Command<'_>) -> R) -> R {
+        use crate::parser::Parser;
+        use crate::types::StringPool;
+        use std::io::{BufReader, Cursor, Read};
+
+        let pool = StringPool::new(1024);
+        let reader =
+            BufReader::new(Box::new(Cursor::new(spec.as_bytes().to_vec())) as Box<dyn Read>);
+        let parser = Parser::new(reader, &pool).unwrap();
+        let command = crate::command::Command::new(None).parse(&parser).unwrap();
+        f(&command)
+    }
+
     fn root_with_subcommands() -> HelpSpec {
         HelpSpec {
             program: "wayshot".to_string(),
@@ -575,5 +636,43 @@ mod tests {
         assert!(json.contains("\"value\":\"png \""));
         assert!(json.contains("\"description\": \"       *set value for --filetype\""));
         assert!(json.contains("\"style\": {\"fg\": \"xterm_plum2\"}"));
+    }
+
+    #[test]
+    fn completes_enum_option_values() {
+        let spec = r#"{
+            meta { name: "demo" }
+            def types: enum ["jpeg", "png"]
+            let t/type :types "png" => TYPE "Type"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let help_spec = HelpSpec::from_command(command);
+            let args = vec!["--type".to_string(), String::new()];
+            let completions = complete(&help_spec, &args);
+
+            assert_eq!(completions.len(), 2);
+            assert_eq!(completions[0].value, "jpeg");
+            assert_eq!(completions[1].value, "png");
+            assert_eq!(completions[0].kind, CompletionKind::Value);
+        });
+    }
+
+    #[test]
+    fn completes_shape_enum_values() {
+        let spec = r#"{
+            meta { name: "demo" }
+            def types: enum ["jpeg", "png"]
+            shape: *types
+        }"#;
+
+        with_parsed(spec, |command| {
+            let help_spec = HelpSpec::from_command(command);
+            let completions = complete(&help_spec, &[String::new()]);
+
+            assert_eq!(completions.len(), 2);
+            assert_eq!(completions[0].value, "jpeg");
+            assert_eq!(completions[1].value, "png");
+        });
     }
 }

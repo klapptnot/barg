@@ -92,7 +92,7 @@ impl ValueType {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct TypeDef<'a> {
     pub kind: &'a str,
     pub args: Vec<&'a str>,
@@ -410,73 +410,29 @@ pub fn parse_type<'a>(parser: &'a Parser) -> Result<(&'a str, TypeDef<'a>), Box<
     parser.expect_whitespace()?;
 
     let name = parser.next_token(64)?;
-    let delim = parser.take_delim().expect(PARSER_EXPECT);
+    parser.expect(':')?;
 
-    let ty = match delim {
-        ':' => {
+    parser.expect_whitespace()?;
+    let word = parser.next_token(32)?;
+
+    let ty = match word {
+        "range" => {
             parser.expect_whitespace()?;
 
-            let word = parser.next_token(32)?;
+            let min = parser.next_token(32)?;
 
-            match word {
-                "range" => {
-                    parser.expect_whitespace()?;
+            parser.expect('.')?;
+            parser.expect('.')?;
 
-                    let min = parser.next_token(32)?;
+            let max = parser.next_token(32)?;
 
-                    parser.expect('.')?;
-                    parser.expect('.')?;
-
-                    let max = parser.next_token(32)?;
-
-                    TypeDef {
-                        kind: "range",
-                        args: vec![min, max],
-                    }
-                }
-
-                "files" | "folder" => {
-                    parser.expect_whitespace()?;
-                    let must_exist = parser.next_token(16)?;
-
-                    TypeDef {
-                        kind: word,
-                        args: vec![must_exist],
-                    }
-                }
-
-                "git" | "path" => {
-                    parser.expect_whitespace()?;
-                    let sub = parser.next_token(32)?;
-
-                    TypeDef {
-                        kind: word,
-                        args: vec![sub],
-                    }
-                }
-
-                _ => {
-                    let regex = parser.expect_string()?;
-
-                    parser.expect_whitespace()?;
-                    parser.expect('-')?;
-                    parser.expect('>')?;
-                    parser.expect_whitespace()?;
-
-                    let transform = parser.expect_string()?;
-
-                    TypeDef {
-                        kind: "regex",
-                        args: vec![regex, transform],
-                    }
-                }
+            TypeDef {
+                kind: "range",
+                args: vec![min, max],
             }
         }
 
-        '=' | ' ' => {
-            if delim == ' ' {
-                parser.expect('=')?;
-            }
+        "enum" => {
             parser.expect_whitespace()?;
             parser.expect('[')?;
 
@@ -493,7 +449,7 @@ pub fn parse_type<'a>(parser: &'a Parser) -> Result<(&'a str, TypeDef<'a>), Box<
                     ']' => break,
                     ' ' => parser.expect(',')?,
                     _ => {
-                        return parser.fail(format!("Expected ',' or ']', found '{}'", delim));
+                        return parser.fail(format!("Expected ',' or ']', found '{}'", char));
                     }
                 }
             }
@@ -505,7 +461,19 @@ pub fn parse_type<'a>(parser: &'a Parser) -> Result<(&'a str, TypeDef<'a>), Box<
         }
 
         _ => {
-            return parser.fail(format!("Expected '=' or ':', found '{}'", delim));
+            let regex = parser.expect_string()?;
+
+            parser.expect_whitespace()?;
+            parser.expect('-')?;
+            parser.expect('>')?;
+            parser.expect_whitespace()?;
+
+            let transform = parser.expect_string()?;
+
+            TypeDef {
+                kind: "regex",
+                args: vec![regex, transform],
+            }
         }
     };
 

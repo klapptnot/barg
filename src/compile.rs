@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 
-use crate::command::{Command, Parameter, SwitchGroup, ValueType};
+use crate::command::{Command, Parameter, SwitchGroup, TypeDef, ValueType};
 use crate::help_spec::HelpSpec;
 use crate::vm::{VmInstruction, VmOp};
 
@@ -148,7 +148,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile(mut self) -> Result<Compiled, CompileError> {
-        self.compile_command(self.root)?;
+        self.compile_command(self.root, &HashMap::new())?;
 
         let bytecode = self.asm.finish();
         let help = HelpSpec::from_command(self.root).encode();
@@ -166,12 +166,21 @@ impl<'a> Compiler<'a> {
         format!("{prefix}_{}", self.label_counter)
     }
 
-    fn compile_command(&mut self, command: &'a Command<'a>) -> Result<(), CompileError> {
+    fn compile_command(
+        &mut self,
+        command: &'a Command<'a>,
+        inherited: &HashMap<&str, TypeDef<'a>>,
+    ) -> Result<(), CompileError> {
+        let mut types: HashMap<&str, TypeDef<'a>> = inherited.clone();
+        for (name, type_def) in &command.types {
+            types.insert(name, type_def.clone());
+        }
+
         let mut options: Vec<_> = command.options.values().collect();
         options.sort_by_key(|param| param.label.unwrap_or(""));
 
         for param in options {
-            self.compile_option(command, param)?;
+            self.compile_option(param, &types)?;
         }
 
         let mut switches: Vec<_> = command.switch.values().collect();
@@ -195,7 +204,7 @@ impl<'a> Compiler<'a> {
                 length,
             });
             self.asm.jump(VmOp::Ncmd, 0, skip.clone());
-            self.compile_command(subcommand)?;
+            self.compile_command(subcommand, &types)?;
             self.asm.label(skip);
         }
 
@@ -204,8 +213,8 @@ impl<'a> Compiler<'a> {
 
     fn compile_option(
         &mut self,
-        command: &'a Command<'a>,
         param: &'a Parameter<'a>,
+        types: &HashMap<&str, TypeDef<'a>>,
     ) -> Result<(), CompileError> {
         let label = param.label.unwrap_or("?");
         let not_found = self.next_label("not_found");
@@ -266,7 +275,7 @@ impl<'a> Compiler<'a> {
         self.asm.label(not_found);
 
         if let Some(default) = param.def {
-            let default = self.validate_default(command, param, default)?;
+            let default = self.validate_default(param, default, types)?;
             let (default_offset, default_length) = self.strings.intern(&default);
             self.asm.emit(VmInstruction {
                 op: VmOp::Load,
@@ -462,18 +471,16 @@ impl<'a> Compiler<'a> {
 
     fn validate_default(
         &self,
-        command: &'a Command<'a>,
         param: &'a Parameter<'a>,
         default: &'a str,
+        types: &HashMap<&str, TypeDef<'a>>,
     ) -> Result<String, CompileError> {
         let Some(type_ref) = param.type_ref else {
             return Ok(default.to_string());
         };
 
-        let type_def = command
-            .types
+        let type_def = types
             .get(type_ref)
-            .or_else(|| self.root.types.get(type_ref))
             .ok_or_else(|| CompileError::UnknownType(type_ref.to_string()))?;
 
         match crate::validate::validate(type_def, default) {
