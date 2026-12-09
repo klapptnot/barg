@@ -50,6 +50,11 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         return help_mode(&args);
     }
 
+    if args[1] == "version" {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return Ok(ExitCode::SUCCESS);
+    }
+
     if args[1] == "compile" {
         return compile_mode(&args);
     }
@@ -89,6 +94,13 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let pool = StringPool::new(1 * 1024);
     let parser = Parser::from_source(source, &pool).with_name(source_name(spec_path));
     let command = Command::new(None).parse(&parser)?;
+
+    if let Err(errors) = command.validate(source_name(spec_path)) {
+        for error in errors {
+            eprintln!("{error}");
+        }
+        return Ok(ExitCode::FAILURE);
+    }
 
     // The help renderer only needs the flat `HelpSpec`, not the AST. A compiled
     // artifact would decode this from its help section instead.
@@ -147,6 +159,14 @@ fn compile_mode(args: &[String]) -> Result<ExitCode, Box<dyn std::error::Error>>
     let pool = StringPool::new(1 * 1024);
     let parser = Parser::from_source(source, &pool).with_name(source_name(spec_path));
     let command = Command::new(None).parse(&parser)?;
+
+    if let Err(errors) = command.validate(source_name(spec_path)) {
+        for error in errors {
+            eprintln!("{error}");
+        }
+        return Ok(ExitCode::FAILURE);
+    }
+
     let compiled = compile(&command)?;
 
     write_binary(
@@ -168,22 +188,30 @@ fn exec_mode(
     let spec = load_mmap(binary_path)?;
     let data = spec.data.unwrap_or(&[]);
 
-    if let Some(help_bytes) = spec.help {
-        let help_spec = HelpSpec::decode(help_bytes)?;
+    let help_spec = match spec.help {
+        Some(help_bytes) => Some(HelpSpec::decode(help_bytes)?),
+        None => None,
+    };
+
+    let path = match &help_spec {
+        Some(help_spec) => resolve_path(help_spec, user_args),
+        None => Vec::new(),
+    };
+
+    if let Some(help_spec) = &help_spec {
         let config = HelpConfig {
             program: help_spec.program.clone(),
             color: env::var_os("NO_COLOR").is_none(),
         };
-        let path = resolve_path(&help_spec, user_args);
         let wants_help = user_args.iter().any(|arg| arg == "-h" || arg == "--help");
 
         if wants_help && help_spec.help_enabled {
-            print!("{}", render_help(&help_spec, &path, &config)?);
+            print!("{}", render_help(help_spec, &path, &config)?);
             return Ok(ExitCode::SUCCESS);
         }
 
         if path.is_empty() && help_spec.subcommand_required && !help_spec.subcommands.is_empty() {
-            eprintln!("{}", missing_subcommand_error(&help_spec, &config));
+            eprintln!("{}", missing_subcommand_error(help_spec, &config));
             return Ok(ExitCode::FAILURE);
         }
     }
@@ -210,6 +238,15 @@ fn exec_mode(
         result.insert(name.to_string(), value);
     }
 
+    if let Some(help_spec) = &help_spec {
+        let mut command_path = vec![help_spec.program.clone()];
+        command_path.extend(path.iter().map(|segment| segment.to_string()));
+        result.insert(
+            "BARG_COMMAND".to_string(),
+            EmitterValue::Array(command_path),
+        );
+    }
+
     print!("{}", emit(format, &result));
     Ok(ExitCode::SUCCESS)
 }
@@ -225,6 +262,7 @@ fn help_mode(args: &[String]) -> Result<ExitCode, Box<dyn std::error::Error>> {
         Some("comp") => vec!["comp"],
         Some("compile") => vec!["compile"],
         Some("exec") => vec!["exec"],
+        Some("version") => vec!["version"],
         Some("help") => vec!["help"],
         _ => Vec::new(),
     };
@@ -236,7 +274,8 @@ fn help_mode(args: &[String]) -> Result<ExitCode, Box<dyn std::error::Error>> {
 fn print_usage() {
     eprintln!("Usage: barg [run:<fmt>|comp:<fmt>|exec:<fmt>] <file|-> [args...]");
     eprintln!("       barg compile <spec> <output>");
-    eprintln!("       barg help [run|comp|compile|exec|help]");
+    eprintln!("       barg version");
+    eprintln!("       barg help [run|comp|compile|exec|version|help]");
 }
 
 fn is_binary(path: &str) -> bool {
@@ -353,6 +392,13 @@ fn cli_help_spec() -> HelpSpec {
                         "{acc}Examples{r}:\n  {cmd}barg{r} exec:json spec.bin build --release"
                             .to_string(),
                     ),
+                    ..Default::default()
+                },
+            },
+            SubcommandSpec {
+                name: "version".to_string(),
+                help: HelpSpec {
+                    summary: Some("Show the barg version".to_string()),
                     ..Default::default()
                 },
             },

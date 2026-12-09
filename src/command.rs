@@ -1,6 +1,7 @@
 use crate::parser::{PARSER_EXPECT, Parser};
 use std::collections::HashMap;
 use std::error::Error;
+use std::fmt;
 
 #[derive(Debug)]
 pub struct Command<'a> {
@@ -11,6 +12,9 @@ pub struct Command<'a> {
     pub options: HashMap<&'a str, Parameter<'a>>,
     pub switch: HashMap<&'a str, SwitchGroup<'a>>,
     pub types: HashMap<&'a str, TypeDef<'a>>,
+    /// `unpin KEY` directives: (key, line).
+    pub unpins: Vec<(&'a str, usize)>,
+    pub line: usize,
 }
 
 #[derive(Debug)]
@@ -44,6 +48,8 @@ pub struct Parameter<'a> {
     pub required: bool,
     pub def: Option<&'a str>,
     pub desc: Option<&'a str>,
+    pub pinned: bool,
+    pub line: usize,
 }
 
 #[derive(Debug)]
@@ -53,6 +59,8 @@ pub struct SwitchGroup<'a> {
     pub required: bool,
     pub def: Option<&'a str>,
     pub args: Vec<SwitchArg<'a>>,
+    pub pinned: bool,
+    pub line: usize,
 }
 
 #[derive(Debug)]
@@ -108,10 +116,13 @@ impl<'a> Command<'a> {
             options: HashMap::new(),
             switch: HashMap::new(),
             types: HashMap::new(),
+            unpins: Vec::new(),
+            line: 1,
         }
     }
 
     pub fn parse(mut self, parser: &'a Parser) -> Result<Self, Box<dyn Error>> {
+        self.line = parser.line();
         let _ = parser.expect('{');
 
         loop {
@@ -160,37 +171,336 @@ impl<'a> Command<'a> {
                 }
                 "let" | "set" => {
                     let is_req = word.starts_with("s");
-                    let kind = parser.stage_token(64)?;
-
-                    if kind == "switch" {
-                        parser.stage_clear();
-                        parser.expect_whitespace()?;
-
-                        let switch = SwitchGroup::new(is_req).parse(parser)?;
-                        let label = switch.label.unwrap();
-
-                        if self.switch.contains_key(label) {
-                            return parser.fail(format!("Duplicated parameter: {label}"));
-                        }
-                        self.switch.insert(label, switch);
-                        continue;
-                    }
-
-                    let param = Parameter::new(is_req).parse(parser)?;
-                    let label = param.label.unwrap();
-
-                    if self.options.contains_key(label) {
-                        return parser.fail(format!("Duplicated parameter: {label}"));
-                    }
-
-                    self.options.insert(label, param);
+                    self.insert_declaration(parser, is_req, false)?;
                 }
+                "pin" => {
+                    let kind = parser.next_token(64)?;
+                    let is_req = match kind {
+                        "let" => false,
+                        "set" => true,
+                        _ => {
+                            return parser.fail(format!(
+                                "Expected 'let' or 'set' after 'pin', found '{kind}'"
+                            ));
+                        }
+                    };
+
+                    self.insert_declaration(parser, is_req, true)?;
+                }
+                "unpin" => loop {
+                    let key = parser.next_token(64)?;
+                    let delim = parser.peek_delim();
+
+                    if key.is_empty() && delim == Some('}') {
+                        break;
+                    }
+
+                    if is_keyword(key) {
+                        parser.stage_set(key);
+                        break;
+                    }
+
+                    let line = parser.line();
+                    self.unpins.push((key, line));
+                },
                 _ => {
                     return parser.fail(format!("Unknown keyword: {}", word));
                 }
             }
         }
         Ok(self)
+    }
+
+    fn insert_declaration(
+        &mut self,
+        parser: &'a Parser,
+        is_req: bool,
+        pinned: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        match parse_declaration(parser, is_req, pinned)? {
+            Declaration::Param(param) => {
+                if pinned && param.required {
+                    return parser.fail(
+                        "`pin set` is not allowed: required options in every subcommand are usually a mistake",
+                    );
+                }
+
+                let label = param.label.unwrap();
+                if self.options.contains_key(label) {
+                    return parser.fail(format!("Duplicated parameter: {label}"));
+                }
+                self.options.insert(label, param);
+            }
+            Declaration::Switch(switch) => {
+                if pinned && switch.required {
+                    return parser.fail(
+                        "`pin set switch` is not allowed: required options in every subcommand are usually a mistake",
+                    );
+                }
+
+                let label = switch.label.unwrap();
+                if self.switch.contains_key(label) {
+                    return parser.fail(format!("Duplicated parameter: {label}"));
+                }
+                self.switch.insert(label, switch);
+            }
+        }
+
+        Ok(())
+    }
+}
+
+enum Declaration<'a> {
+    Param(Parameter<'a>),
+    Switch(SwitchGroup<'a>),
+}
+
+fn parse_declaration<'a>(
+    parser: &'a Parser,
+    is_req: bool,
+    pinned: bool,
+) -> Result<Declaration<'a>, Box<dyn Error>> {
+    let kind = parser.stage_token(64)?;
+
+    if kind == "switch" {
+        parser.stage_clear();
+        parser.expect_whitespace()?;
+
+        let mut switch = SwitchGroup::new(is_req).parse(parser)?;
+        switch.pinned = pinned;
+        Ok(Declaration::Switch(switch))
+    } else {
+        let mut param = Parameter::new(is_req).parse(parser)?;
+        param.pinned = pinned;
+        Ok(Declaration::Param(param))
+    }
+}
+
+fn is_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "command" | "shape" | "meta" | "def" | "let" | "set" | "pin" | "unpin"
+    )
+}
+
+/// The effective options/switches of a command: its own declarations plus the
+/// pinned options inherited from ancestors (minus anything it unpinned).
+pub struct Scope<'a> {
+    pub options: Vec<&'a Parameter<'a>>,
+    pub switches: Vec<&'a SwitchGroup<'a>>,
+    pub pinned_options: Vec<&'a Parameter<'a>>,
+    pub pinned_switches: Vec<&'a SwitchGroup<'a>>,
+}
+
+#[derive(Debug)]
+pub struct ScopeError {
+    pub message: String,
+    pub help: Option<String>,
+}
+
+impl fmt::Display for ScopeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "error: {}", self.message)?;
+        if let Some(help) = &self.help {
+            write!(f, "\nhelp: {help}")?;
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Command<'a> {
+    pub fn scope(
+        &'a self,
+        inherited_pinned_options: &[&'a Parameter<'a>],
+        inherited_pinned_switches: &[&'a SwitchGroup<'a>],
+    ) -> Scope<'a> {
+        let unpinned = |label: Option<&str>| self.unpins.iter().any(|(key, _)| Some(*key) == label);
+
+        let mut pinned_options: Vec<&'a Parameter<'a>> = inherited_pinned_options
+            .iter()
+            .filter(|param| !unpinned(param.label))
+            .copied()
+            .collect();
+        let mut pinned_switches: Vec<&'a SwitchGroup<'a>> = inherited_pinned_switches
+            .iter()
+            .filter(|group| !unpinned(group.label))
+            .copied()
+            .collect();
+
+        for param in self.options.values() {
+            if param.pinned {
+                pinned_options.push(param);
+            }
+        }
+        for group in self.switch.values() {
+            if group.pinned {
+                pinned_switches.push(group);
+            }
+        }
+
+        let mut options: Vec<&'a Parameter<'a>> = self.options.values().collect();
+        for param in &pinned_options {
+            if !self.options.values().any(|own| own.label == param.label) {
+                options.push(param);
+            }
+        }
+
+        let mut switches: Vec<&'a SwitchGroup<'a>> = self.switch.values().collect();
+        for group in &pinned_switches {
+            if !self.switch.values().any(|own| own.label == group.label) {
+                switches.push(group);
+            }
+        }
+
+        Scope {
+            options,
+            switches,
+            pinned_options,
+            pinned_switches,
+        }
+    }
+
+    pub fn validate(&self, source: &str) -> Result<(), Vec<ScopeError>> {
+        let mut errors = Vec::new();
+        self.validate_command(source, &[], &[], &[], &mut errors);
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
+    fn validate_command(
+        &self,
+        source: &str,
+        path: &[&str],
+        inherited_pinned_options: &[&'a Parameter<'a>],
+        inherited_pinned_switches: &[&'a SwitchGroup<'a>],
+        errors: &mut Vec<ScopeError>,
+    ) {
+        let scope = self.scope(inherited_pinned_options, inherited_pinned_switches);
+        let path_str = if path.is_empty() {
+            "root".to_string()
+        } else {
+            path.join(" ")
+        };
+
+        for (key, line) in &self.unpins {
+            let found = inherited_pinned_options
+                .iter()
+                .any(|param| param.label == Some(*key))
+                || inherited_pinned_switches
+                    .iter()
+                    .any(|group| group.label == Some(*key));
+
+            if !found {
+                errors.push(ScopeError {
+                    message: format!(
+                        "{source}:{line}: unpin {key} in `{path_str}`: {key} is not a pinned option in the parent scope"
+                    ),
+                    help: None,
+                });
+            }
+        }
+
+        let inherited_after_unpin: Vec<&'a Parameter<'a>> = inherited_pinned_options
+            .iter()
+            .filter(|pinned| {
+                !self
+                    .unpins
+                    .iter()
+                    .any(|(key, _)| Some(*key) == pinned.label)
+            })
+            .copied()
+            .collect();
+
+        for own in self.options.values() {
+            for pinned in &inherited_after_unpin {
+                let collides = own.label == pinned.label
+                    || (own.short.is_some() && own.short == pinned.short)
+                    || (own.long.is_some() && own.long == pinned.long);
+
+                if collides {
+                    errors.push(ScopeError {
+                        message: format!(
+                            "{source}:{}: option in `{path_str}` collides with pinned `--{}` (line {})",
+                            own.line,
+                            pinned.long.unwrap_or(""),
+                            pinned.line
+                        ),
+                        help: Some(format!(
+                            "add `unpin {}` to `{path_str}` before redeclaring it",
+                            pinned.label.unwrap_or("")
+                        )),
+                    });
+                }
+            }
+        }
+
+        for i in 0..scope.options.len() {
+            for j in (i + 1)..scope.options.len() {
+                let a = scope.options[i];
+                let b = scope.options[j];
+
+                // Own-vs-pinned collisions are reported above with an `unpin` hint.
+                let inherited = inherited_pinned_options
+                    .iter()
+                    .any(|pinned| std::ptr::eq(*pinned, a) || std::ptr::eq(*pinned, b));
+
+                if inherited {
+                    continue;
+                }
+
+                if a.short.is_some() && a.short == b.short {
+                    errors.push(ScopeError {
+                        message: format!(
+                            "{source}:{}: `-{}` in `{path_str}` is duplicated (also line {})",
+                            a.line,
+                            a.short.unwrap(),
+                            b.line
+                        ),
+                        help: None,
+                    });
+                }
+
+                if a.long.is_some() && a.long == b.long {
+                    errors.push(ScopeError {
+                        message: format!(
+                            "{source}:{}: `--{}` in `{path_str}` is duplicated (also line {})",
+                            a.line,
+                            a.long.unwrap(),
+                            b.line
+                        ),
+                        help: None,
+                    });
+                }
+
+                if a.label.is_some() && a.label == b.label {
+                    errors.push(ScopeError {
+                        message: format!(
+                            "{source}:{}: key `{}` in `{path_str}` is duplicated (also line {})",
+                            a.line,
+                            a.label.unwrap(),
+                            b.line
+                        ),
+                        help: None,
+                    });
+                }
+            }
+        }
+
+        for (name, sub) in &self.commands {
+            let mut sub_path = path.to_vec();
+            sub_path.push(name);
+            sub.validate_command(
+                source,
+                &sub_path,
+                &scope.pinned_options,
+                &scope.pinned_switches,
+                errors,
+            );
+        }
     }
 }
 
@@ -267,6 +577,8 @@ impl<'a> Parameter<'a> {
     }
 
     pub fn parse(mut self, parser: &'a Parser) -> Result<Self, Box<dyn Error>> {
+        self.line = parser.line();
+
         let flag = parser.next_token_with(64, true)?;
         let delim = parser.take_delim().expect(PARSER_EXPECT);
 
@@ -361,10 +673,14 @@ impl<'a> SwitchGroup<'a> {
             args: Vec::new(),
             label: None,
             def: None,
+            pinned: false,
+            line: 0,
         }
     }
 
     fn parse(mut self, parser: &'a Parser<'_>) -> Result<Self, Box<dyn Error>> {
+        self.line = parser.line();
+
         self.name = Some(parser.expect_string()?);
         if !self.required {
             self.def = Some(parser.expect_string()?);
@@ -586,6 +902,22 @@ mod tests {
 
         with_parsed(&spec, |command| {
             assert!(command.options.contains_key("ENABLE_VERBOSE"));
+        });
+    }
+
+    #[test]
+    fn unpin_then_redeclare_is_allowed() {
+        let spec = r#"{
+            meta { name: "demo" }
+            pin let f/force :flag => FORCE "Force"
+            command "build" {
+                unpin FORCE
+                let f/force :flag => FORCE "Mine"
+            }
+        }"#;
+
+        with_parsed(spec, |command| {
+            assert!(command.validate("test").is_ok());
         });
     }
 

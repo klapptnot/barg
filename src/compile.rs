@@ -148,7 +148,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile(mut self) -> Result<Compiled, CompileError> {
-        self.compile_command(self.root, &HashMap::new())?;
+        self.compile_command(self.root, &HashMap::new(), &[], &[])?;
 
         let bytecode = self.asm.finish();
         let help = HelpSpec::from_command(self.root).encode();
@@ -170,31 +170,24 @@ impl<'a> Compiler<'a> {
         &mut self,
         command: &'a Command<'a>,
         inherited: &HashMap<&str, TypeDef<'a>>,
+        parent_pinned_options: &[&'a Parameter<'a>],
+        parent_pinned_switches: &[&'a SwitchGroup<'a>],
     ) -> Result<(), CompileError> {
+        let scope = command.scope(parent_pinned_options, parent_pinned_switches);
+
         let mut types: HashMap<&str, TypeDef<'a>> = inherited.clone();
         for (name, type_def) in &command.types {
             types.insert(name, type_def.clone());
         }
 
-        let mut options: Vec<_> = command.options.values().collect();
-        options.sort_by_key(|param| param.label.unwrap_or(""));
+        let after = self.next_label("after_scope");
 
-        for param in options {
-            self.compile_option(param, &types)?;
-        }
-
-        let mut switches: Vec<_> = command.switch.values().collect();
-        switches.sort_by_key(|group| group.label.unwrap_or(""));
-
-        for group in switches {
-            self.compile_switch(group);
-        }
-
+        // Nested subcommands first; if one is present, its block owns the scope.
         let mut subcommands: Vec<_> = command.commands.iter().collect();
         subcommands.sort_by_key(|(name, _)| *name);
 
         for (name, subcommand) in subcommands {
-            let skip = self.next_label("skip_command");
+            let next = self.next_label("next_command");
             let (offset, length) = self.strings.intern(name);
             self.asm.emit(VmInstruction {
                 op: VmOp::Load,
@@ -203,11 +196,33 @@ impl<'a> Compiler<'a> {
                 offset,
                 length,
             });
-            self.asm.jump(VmOp::Ncmd, 0, skip.clone());
-            self.compile_command(subcommand, &types)?;
-            self.asm.label(skip);
+            self.asm.jump(VmOp::Ncmd, 0, next.clone());
+            self.compile_command(
+                subcommand,
+                &types,
+                &scope.pinned_options,
+                &scope.pinned_switches,
+            )?;
+            self.asm.jump(VmOp::Jump, 0, after.clone());
+            self.asm.label(next);
         }
 
+        // No nested subcommand present: this command is final, so parse its scope.
+        let mut options: Vec<_> = scope.options.iter().copied().collect();
+        options.sort_by_key(|param| param.label.unwrap_or(""));
+
+        for param in options {
+            self.compile_option(param, &types)?;
+        }
+
+        let mut switches: Vec<_> = scope.switches.iter().copied().collect();
+        switches.sort_by_key(|group| group.label.unwrap_or(""));
+
+        for group in switches {
+            self.compile_switch(group);
+        }
+
+        self.asm.label(after);
         Ok(())
     }
 
@@ -528,7 +543,7 @@ mod tests {
                 }
                 let o/output :str "./dist" => OUTPUT "Output"
             }
-            let v/verbose :flag => VERBOSE "Verbose"
+            pin let v/verbose :flag => VERBOSE "Verbose"
         }"#;
 
         with_parsed(spec, |command| {
@@ -575,6 +590,30 @@ mod tests {
                 Some(Value::Str(value)) => assert_eq!(*value, "false"),
                 other => panic!("unexpected VERBOSE: {other:?}"),
             }
+        });
+    }
+
+    #[test]
+    fn compiles_unpin() {
+        let spec = r#"{
+            meta { name: "demo" }
+            pin let f/force :flag => FORCE "Force"
+            let V/version :flag => VERSION "Version"
+            command "build" {
+                unpin FORCE
+                let j/jobs :int "4" => BUILD_JOBS "Jobs"
+            }
+        }"#;
+
+        with_parsed(spec, |command| {
+            let compiled = compile(command).unwrap();
+            let strings = std::str::from_utf8(&compiled.strings).unwrap();
+            let mut vm = CompactVM::new(strings, &compiled.data, &compiled.bytecode);
+            let output = vm.run(&["demo", "build", "--jobs", "8"]).unwrap();
+
+            assert!(!output.contains_key("FORCE"));
+            assert!(!output.contains_key("VERSION"));
+            assert!(output.contains_key("BUILD_JOBS"));
         });
     }
 }

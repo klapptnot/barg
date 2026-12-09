@@ -5,17 +5,8 @@ use std::path::Path;
 
 const MAGIC_BYTES: u32 = 0x67726162;
 const EXPECTED_HEADER_SIZE: u32 = 40;
-const BIN_FORMAT_VERSION: u64 = 1;
+const BIN_FORMAT_VERSION: u64 = 2;
 const ADLER_MOD: u32 = 65521;
-
-#[derive(Debug)]
-pub struct Header {
-    pub version: u64,
-    pub string_size: u64,
-    pub data_size: u64,
-    pub bytecode_size: u64,
-    pub help_size: u64,
-}
 
 #[derive(Debug)]
 pub struct MmappedFileSpec<'a> {
@@ -84,6 +75,14 @@ pub fn load_mmap(path: impl AsRef<Path>) -> Result<MmappedFileSpec<'static>, io:
         ));
     }
     let header_bytes = &total_bytes[header_start..header_end];
+
+    let version = u64::from_le_bytes(header_bytes[0..8].try_into().unwrap());
+    if version > BIN_FORMAT_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("binary format version {version} is newer than supported {BIN_FORMAT_VERSION}"),
+        ));
+    }
 
     let string_size = u64::from_le_bytes(header_bytes[8..16].try_into().unwrap()) as usize;
     let data_size = u64::from_le_bytes(header_bytes[16..24].try_into().unwrap()) as usize;

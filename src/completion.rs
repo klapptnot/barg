@@ -132,7 +132,7 @@ pub fn complete(root: &HelpSpec, args: &[String]) -> Vec<Completion> {
     }
 
     // A value is expected: complete it, or return nothing (the fixed behavior).
-    if let Some(option) = find_option(spec, root, prev) {
+    if let Some(option) = find_option(spec, prev) {
         if option.type_name != "flag" {
             return complete_values(option, prev, curr);
         }
@@ -174,29 +174,6 @@ pub fn complete(root: &HelpSpec, args: &[String]) -> Vec<Completion> {
 
     let mut options: Vec<&OptionSpec> = spec.options.iter().collect();
     let mut switches: Vec<&SwitchSpec> = spec.switches.iter().collect();
-
-    // Root options/switches are global, so they also apply to subcommands.
-    if !std::ptr::eq(spec, root) {
-        for option in &root.options {
-            if !spec
-                .options
-                .iter()
-                .any(|local| local.long == option.long && local.short == option.short)
-            {
-                options.push(option);
-            }
-        }
-
-        for switch in &root.switches {
-            if !spec
-                .switches
-                .iter()
-                .any(|local| local.name == switch.name && local.label == switch.label)
-            {
-                switches.push(switch);
-            }
-        }
-    }
 
     options.sort_by_key(|option| {
         option
@@ -270,25 +247,22 @@ fn complete_shape(spec: &HelpSpec, position: usize, curr: &str) -> Option<Vec<Co
     )
 }
 
-fn find_option<'a>(spec: &'a HelpSpec, root: &'a HelpSpec, prev: &str) -> Option<&'a OptionSpec> {
+fn find_option<'a>(spec: &'a HelpSpec, prev: &str) -> Option<&'a OptionSpec> {
     if prev.is_empty() {
         return None;
     }
 
-    spec.options
-        .iter()
-        .chain(root.options.iter())
-        .find(|option| {
-            option
-                .long
-                .as_ref()
-                .map(|long| format!("--{long}") == prev)
+    spec.options.iter().find(|option| {
+        option
+            .long
+            .as_ref()
+            .map(|long| format!("--{long}") == prev)
+            .unwrap_or(false)
+            || option
+                .short
+                .map(|short| format!("-{short}") == prev)
                 .unwrap_or(false)
-                || option
-                    .short
-                    .map(|short| format!("-{short}") == prev)
-                    .unwrap_or(false)
-        })
+    })
 }
 
 fn complete_values(option: &OptionSpec, prev: &str, curr: &str) -> Vec<Completion> {

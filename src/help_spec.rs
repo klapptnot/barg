@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 
-use crate::command::{Command, TypeDef};
+use crate::command::{Command, Parameter, SwitchGroup, TypeDef};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HelpSpec {
@@ -80,18 +80,21 @@ pub struct SwitchArgSpec {
 impl HelpSpec {
     /// Flatten a parsed `Command` tree into a serializable help model.
     pub fn from_command(command: &Command<'_>) -> Self {
-        Self::from_command_with_types(command, &HashMap::new())
+        Self::from_command_with_types(command, &HashMap::new(), &[], &[])
     }
 
     fn from_command_with_types(
         command: &Command<'_>,
         inherited: &HashMap<&str, TypeDef<'_>>,
+        inherited_pinned_options: &[&Parameter<'_>],
+        inherited_pinned_switches: &[&SwitchGroup<'_>],
     ) -> Self {
         let mut types: HashMap<&str, TypeDef<'_>> = inherited.clone();
         for (name, type_def) in &command.types {
             types.insert(name, type_def.clone());
         }
 
+        let scope = command.scope(inherited_pinned_options, inherited_pinned_switches);
         let meta = command.meta.as_ref();
 
         let mut subcommands: Vec<SubcommandSpec> = command
@@ -99,14 +102,19 @@ impl HelpSpec {
             .iter()
             .map(|(name, sub)| SubcommandSpec {
                 name: (*name).to_string(),
-                help: HelpSpec::from_command_with_types(sub, &types),
+                help: HelpSpec::from_command_with_types(
+                    sub,
+                    &types,
+                    &scope.pinned_options,
+                    &scope.pinned_switches,
+                ),
             })
             .collect();
         subcommands.sort_by(|a, b| a.name.cmp(&b.name));
 
-        let mut options: Vec<OptionSpec> = command
+        let mut options: Vec<OptionSpec> = scope
             .options
-            .values()
+            .iter()
             .map(|param| OptionSpec {
                 short: param.short,
                 long: param.long.map(str::to_string),
@@ -139,9 +147,9 @@ impl HelpSpec {
             .collect();
         options.sort_by_cached_key(option_sort_key);
 
-        let mut switches: Vec<SwitchSpec> = command
-            .switch
-            .values()
+        let mut switches: Vec<SwitchSpec> = scope
+            .switches
+            .iter()
             .map(|group| SwitchSpec {
                 name: group.name.map(str::to_string),
                 label: group.label.map(str::to_string),

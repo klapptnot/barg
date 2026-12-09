@@ -185,29 +185,6 @@ pub fn render_help(
     entries.extend(spec.options.iter().map(Entry::Option));
     entries.extend(spec.switches.iter().map(Entry::Switch));
 
-    // Root options/switches are global, so they also apply to subcommands.
-    if !path.is_empty() {
-        for option in &root.options {
-            if !spec
-                .options
-                .iter()
-                .any(|local| local.long == option.long && local.short == option.short)
-            {
-                entries.push(Entry::Option(option));
-            }
-        }
-
-        for switch in &root.switches {
-            if !spec
-                .switches
-                .iter()
-                .any(|local| local.name == switch.name && local.label == switch.label)
-            {
-                entries.push(Entry::Switch(switch));
-            }
-        }
-    }
-
     entries.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
     let has_options = !entries.is_empty() || spec.help_enabled;
 

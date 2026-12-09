@@ -184,6 +184,7 @@ pub enum VmError {
         found: &'static str,
     },
     Thrown(u64),
+    UnknownFlag(String),
 }
 
 impl fmt::Display for VmError {
@@ -209,6 +210,7 @@ impl fmt::Display for VmError {
                 write!(f, "type mismatch: expected {expected}, found {found}")
             }
             VmError::Thrown(reason) => write!(f, "thrown (reason {reason})"),
+            VmError::UnknownFlag(flag) => write!(f, "unknown flag: {flag}"),
         }
     }
 }
@@ -225,6 +227,13 @@ pub struct CompactVM<'a> {
     rip: usize,
     output: HashMap<&'a str, Value<'a>>,
     argv: &'a [&'a str],
+    used: Vec<bool>,
+}
+
+struct FlagHit<'a> {
+    value: Option<&'a str>,
+    flag_index: usize,
+    value_index: Option<usize>,
 }
 
 impl<'a> CompactVM<'a> {
@@ -237,6 +246,7 @@ impl<'a> CompactVM<'a> {
             rip: 0,
             output: HashMap::new(),
             argv: &[],
+            used: Vec::new(),
         }
     }
 
@@ -266,12 +276,19 @@ impl<'a> CompactVM<'a> {
         self.rip = 0;
         self.regs = [Value::None; REGISTER_COUNT];
         self.output.clear();
+        self.used = vec![false; argv.len()];
 
         let count = self.instruction_count();
         while self.rip < count {
             let start = self.rip * INSTRUCTION_SIZE;
             let ins = VmInstruction::decode(&self.program[start..start + INSTRUCTION_SIZE])?;
             self.step(ins)?;
+        }
+
+        for (index, arg) in self.argv.iter().enumerate() {
+            if !self.used[index] && arg.starts_with('-') && *arg != "--" {
+                return Err(VmError::UnknownFlag((*arg).to_string()));
+            }
         }
 
         Ok(&self.output)
@@ -302,8 +319,13 @@ impl<'a> CompactVM<'a> {
                 let long = self.reg_str(R_LONG);
 
                 match self.lookup_flag(short, long) {
-                    Some(value) => {
-                        self.regs[reg] = match value {
+                    Some(hit) => {
+                        self.used[hit.flag_index] = true;
+                        if let Some(value_index) = hit.value_index {
+                            self.used[value_index] = true;
+                        }
+
+                        self.regs[reg] = match hit.value {
                             Some(value) => Value::Str(value),
                             None => Value::Bool(true),
                         };
@@ -450,34 +472,51 @@ impl<'a> CompactVM<'a> {
         Ok(())
     }
 
-    /// Look up a flag in argv. Returns `Some(Some(value))` when the flag is
-    /// present with a value, `Some(None)` when it is present as a bare flag,
-    /// and `None` when it is absent.
-    fn lookup_flag(&self, short: Option<char>, long: Option<&str>) -> Option<Option<&'a str>> {
+    /// Look up a flag in argv, returning its value and the argv indices it
+    /// consumed.
+    fn lookup_flag(&self, short: Option<char>, long: Option<&str>) -> Option<FlagHit<'a>> {
         for (index, arg) in self.argv.iter().enumerate() {
             let arg: &'a str = arg;
 
             if let Some(long) = long {
                 let long_token = format!("--{long}");
                 if arg == long_token.as_str() {
-                    return Some(self.flag_value_at(index + 1));
+                    let value_index = self.value_index_at(index + 1);
+                    return Some(FlagHit {
+                        value: value_index.map(|value_index| self.argv[value_index]),
+                        flag_index: index,
+                        value_index,
+                    });
                 }
 
                 let long_eq = format!("--{long}=");
                 if let Some(value) = arg.strip_prefix(long_eq.as_str()) {
-                    return Some(Some(value));
+                    return Some(FlagHit {
+                        value: Some(value),
+                        flag_index: index,
+                        value_index: None,
+                    });
                 }
             }
 
             if let Some(short) = short {
                 let short_token = format!("-{short}");
                 if arg == short_token.as_str() {
-                    return Some(self.flag_value_at(index + 1));
+                    let value_index = self.value_index_at(index + 1);
+                    return Some(FlagHit {
+                        value: value_index.map(|value_index| self.argv[value_index]),
+                        flag_index: index,
+                        value_index,
+                    });
                 }
 
                 let short_eq = format!("-{short}=");
                 if let Some(value) = arg.strip_prefix(short_eq.as_str()) {
-                    return Some(Some(value));
+                    return Some(FlagHit {
+                        value: Some(value),
+                        flag_index: index,
+                        value_index: None,
+                    });
                 }
             }
         }
@@ -485,12 +524,12 @@ impl<'a> CompactVM<'a> {
         None
     }
 
-    fn flag_value_at(&self, index: usize) -> Option<&'a str> {
+    fn value_index_at(&self, index: usize) -> Option<usize> {
         let next: &'a str = *self.argv.get(index)?;
         if next.starts_with('-') {
             None
         } else {
-            Some(next)
+            Some(index)
         }
     }
 

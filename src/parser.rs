@@ -123,10 +123,6 @@ impl<'a> Parser<'a> {
         *self.token.borrow_mut() = None;
     }
 
-    pub fn stage_peek(&self) -> Option<&'a str> {
-        *self.token.borrow()
-    }
-
     pub fn take_delim(&self) -> Option<char> {
         let delim = (*self.delim.borrow_mut()).take();
         if delim.is_some() {
@@ -320,6 +316,16 @@ impl<'a> Parser<'a> {
     /// Format an error at the current position.
     pub fn error(&self, message: impl Into<String>) -> Box<dyn Error> {
         self.error_at(self.reader.borrow().position(), message)
+    }
+
+    /// Current source line (1-based).
+    pub fn line(&self) -> usize {
+        self.reader.borrow().position().0
+    }
+
+    /// Stage a token so the next `next_token` returns it.
+    pub fn stage_set(&self, token: &'a str) {
+        *self.token.borrow_mut() = Some(token);
     }
 
     /// Return an error at the current position.

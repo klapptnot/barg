@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt;
 
-use crate::command::{Command, Parameter, TypeDef, ValueType};
+use crate::command::{Command, Parameter, Scope, SwitchGroup, TypeDef, ValueType};
 use crate::emitter::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,14 +46,21 @@ pub fn hydrate(
         .map(|(name, type_def)| (*name, type_def.clone()))
         .collect();
 
-    hydrate_options(command, &types, argv, &mut result, &mut used)?;
+    let mut pinned_options: Vec<&Parameter<'_>> = Vec::new();
+    let mut pinned_switches: Vec<&SwitchGroup<'_>> = Vec::new();
+    let mut scope = command.scope(&pinned_options, &pinned_switches);
+
     for (index, subcommand) in &chain {
         used[*index] = true;
         for (name, type_def) in &subcommand.types {
             types.insert(name, type_def.clone());
         }
-        hydrate_options(subcommand, &types, argv, &mut result, &mut used)?;
+        pinned_options = scope.pinned_options.clone();
+        pinned_switches = scope.pinned_switches.clone();
+        scope = subcommand.scope(&pinned_options, &pinned_switches);
     }
+
+    hydrate_options(&scope, &types, argv, &mut result, &mut used)?;
 
     let mut path = vec![command.name.to_string()];
     for (_, subcommand) in &chain {
@@ -89,13 +96,13 @@ pub fn hydrate(
 }
 
 fn hydrate_options(
-    command: &Command<'_>,
+    scope: &Scope<'_>,
     types: &HashMap<&str, TypeDef<'_>>,
     argv: &[String],
     result: &mut BTreeMap<String, Value>,
     used: &mut [bool],
 ) -> Result<(), HydrateError> {
-    for param in command.options.values() {
+    for param in scope.options.iter().copied() {
         let label = param.label.unwrap_or("?");
 
         match find_flag(argv, param.short, param.long) {
@@ -136,7 +143,7 @@ fn hydrate_options(
         }
     }
 
-    for group in command.switch.values() {
+    for group in scope.switches.iter().copied() {
         let label = group.label.unwrap_or("?");
         let mut found = None;
 
@@ -281,7 +288,7 @@ mod tests {
                 let o/output :str "./dist" => BUILD_OUTPUT "Output directory"
                 let j/jobs :int "4" => BUILD_JOBS "Maximum parallel build jobs"
             }
-            let v/verbose :flag => ENABLE_VERBOSE "Enable verbose logging"
+            pin let v/verbose :flag => ENABLE_VERBOSE "Enable verbose logging"
         }"#;
 
         with_parsed(spec, |command| {

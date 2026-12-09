@@ -17,10 +17,6 @@ impl StringPool {
         }
     }
 
-    pub fn get_chunk_size(&self) -> usize {
-        self.chunk_size
-    }
-
     /// Takes a string, finds/creates a pool with space,
     /// appends it, and returns a stable reference.
     pub fn push(&self, s: &str) -> &str {
