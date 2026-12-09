@@ -12,7 +12,7 @@
   def types: enum ["jpeg", "png"]
   def quality: range 70..100
 
-  shape: int *str
+  shape: int str!
 
   command "build" {
     meta {

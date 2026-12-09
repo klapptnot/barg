@@ -178,12 +178,16 @@ impl HelpSpec {
                     .as_ref()
                     .map(|fixed| fixed.iter().map(|name| enum_values(&types, name)).collect())
                     .unwrap_or_default();
-                let variadic = command.shape.variaditic.to_string();
-                let variadic_values = enum_values(&types, &variadic);
+                let variadic = command.shape.variaditic.map(|name| name.to_string());
+                let variadic_values = command
+                    .shape
+                    .variaditic
+                    .map(|name| enum_values(&types, name))
+                    .unwrap_or_default();
 
                 Some(ShapeSpec {
                     fixed,
-                    variadic: Some(variadic),
+                    variadic,
                     fixed_values,
                     variadic_values,
                 })

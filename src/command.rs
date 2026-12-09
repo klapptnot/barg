@@ -66,7 +66,7 @@ pub struct SwitchArg<'a> {
 #[derive(Debug)]
 pub struct ParamShape<'a> {
     pub fixed: Option<Vec<&'a str>>,
-    pub variaditic: &'a str,
+    pub variaditic: Option<&'a str>,
     /// Whether a `shape:` declaration was actually present.
     pub declared: bool,
 }
@@ -313,7 +313,7 @@ impl<'a> ParamShape<'a> {
     pub fn new() -> Self {
         Self {
             fixed: None,
-            variaditic: "str",
+            variaditic: None,
             declared: false,
         }
     }
@@ -328,12 +328,22 @@ impl<'a> ParamShape<'a> {
 
             if delim == '*' {
                 let word = parser.next_token(16)?;
-                self.variaditic = word;
+                self.variaditic = Some(word);
 
                 if !fixed_args.is_empty() {
                     self.fixed = Some(fixed_args)
                 };
 
+                return Ok(());
+            }
+
+            if delim == '!' {
+                if !word.is_empty() {
+                    fixed_args.push(word);
+                }
+
+                self.fixed = Some(fixed_args);
+                self.variaditic = None;
                 return Ok(());
             }
 
