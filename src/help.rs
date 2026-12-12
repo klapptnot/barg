@@ -1,8 +1,7 @@
 //! Help and error rendering, matching the appearance of `barg.sh`.
 //!
-//! Rendering operates on [`HelpSpec`], not on the compile-time `Command` AST,
-//! so the same renderer works for a parsed spec and for a compiled artifact
-//! that carries an encoded `HelpSpec`.
+//! Rendering operates on [`HelpSpec`], not on the `Command` AST, so the
+//! renderer only needs the flat metadata.
 //!
 //! The layout mirrors `barg::gen_help_message` and `barg::exit_msg`:
 //!

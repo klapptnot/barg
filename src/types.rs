@@ -59,24 +59,4 @@ impl StringPool {
 
         unsafe { &*(last.as_str() as *const str) }
     }
-
-    /// Flatten the pool into the contiguous byte layout used by the binary
-    /// format (chunks first, then spills).
-    pub fn as_bytes(&self) -> Vec<u8> {
-        let chunks = self.chunks.borrow();
-        let spills = self.spills.borrow();
-
-        let total = chunks.iter().map(|chunk| chunk.len()).sum::<usize>()
-            + spills.iter().map(|spill| spill.len()).sum::<usize>();
-
-        let mut out = Vec::with_capacity(total);
-        for chunk in chunks.iter() {
-            out.extend_from_slice(chunk.as_bytes());
-        }
-        for spill in spills.iter() {
-            out.extend_from_slice(spill.as_bytes());
-        }
-
-        out
-    }
 }
