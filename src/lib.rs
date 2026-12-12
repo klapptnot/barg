@@ -1,6 +1,4 @@
-pub mod barg;
 pub mod command;
-pub mod compile;
 pub mod completion;
 pub mod emitter;
 pub mod help;
@@ -10,4 +8,3 @@ pub mod parser;
 pub mod regex;
 pub mod types;
 pub mod validate;
-pub mod vm;

@@ -1,6 +1,6 @@
 # barg
 
-DSL/VM based argument parser, help generator, and completion engine.
+DSL based argument parser, help generator, and completion engine.
 
 `barg` reads a small schema DSL, parses a command line against it, and emits
 the result as shell code, Python, or JSON. The same schema drives help and
@@ -15,12 +15,25 @@ Runtime behavior is implemented:
 - output emitters: `bash3`, `bash4`, `python3`, `json`
 - help generation (colors, defaults, epilogs, shapes)
 - completions: TSV and Nushell JSON
-- bytecode VM and binary format (present, not yet wired to the CLI)
 
-Not implemented yet:
+### Why no compiled mode?
 
-- AST → bytecode compiler
-- running a compiled binary
+An earlier revision shipped an AST → bytecode compiler, a 12-byte VM, and a
+binary container. It was removed because it did not pay for itself:
+
+- On an 80 KB schema, `run` and `exec` differ by ~0.2 ms (1.1 ms vs 0.9 ms of
+  parsing work). Compiling shaves ~20% off schema parsing, but the absolute
+  cost is already ~1 ms.
+- The compiled path still loads and runs ~173 KB of bytecode and strings.
+- The VM diverged from `run` for custom types. For example, a
+  `def mm: "\w+" -> "(<<<{0}>>>)"` transform was applied to defaults at
+  compile time but not to user-supplied values at runtime.
+- A `.barg` schema can be executable directly through its shebang
+  (`#!/usr/bin/barg comp:nu`); a compiled `.bin` cannot, because the Adler-32
+  trailer breaks the shebang.
+
+Keeping one execution path avoids keeping the VM, the compiler, and the binary format
+in sync, since that does not pay for itself.
 
 ## Usage
 
@@ -145,26 +158,8 @@ of non-flag tokens, stopping at the first flag or non-matching token.
 | `parser.rs`, `command.rs` | DSL → AST |
 | `hydrate.rs` | argv → result map |
 | `emitter.rs` | result → `bash3` / `bash4` / `python3` / `json` |
-| `help.rs`, `help_spec.rs` | help rendering + serializable `HelpSpec` |
+| `help.rs`, `help_spec.rs` | help rendering + flat `HelpSpec` |
 | `completion.rs` | TSV / Nushell completions |
-| `vm.rs` | 12-byte bytecode interpreter |
-| `barg.rs` | binary format (sections, Adler-32, mmap load) |
 
-`HelpSpec` is a flat, serializable view of the help/completion metadata. It is
-built from the AST at compile time and can be embedded in the binary, so help
-and completions do not need the original `Command` AST at runtime.
-
-## Testing
-
-```sh
-cargo test
-cargo run --example tiny   # hand-written bytecode VM smoke test
-```
-
-## TODO
-
-- **Types** — `def` custom types, enums, and ranges are parsed but not yet
-  linked to parameters or enforced during hydration.
-
-- **Binary file dump and read** — implement the AST → bytecode compiler and
-  running a compiled binary (the VM and binary format already exist).
+`HelpSpec` is a flat view of the help/completion metadata. It is built from the
+AST and lets the renderer work without walking the full `Command` tree.

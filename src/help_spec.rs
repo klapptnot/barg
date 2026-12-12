@@ -1,10 +1,9 @@
 //! A flat, serializable view of the metadata the help renderer needs.
 //!
-//! `Command` is a compile-time AST. Once a spec is compiled to bytecode the
-//! AST is gone, so help must be rendered from data that travels with the
-//! compiled artifact. `HelpSpec` is that data: build it from the AST with
-//! [`HelpSpec::from_command`] at compile time, then [`HelpSpec::encode`] it
-//! into the binary and [`HelpSpec::decode`] it at runtime.
+//! `Command` is the parsed AST. `HelpSpec` is a flat projection of the metadata
+//! needed for help and completions, built with [`HelpSpec::from_command`].
+//! Keeping it separate means the renderer does not need to walk the full
+//! `Command` tree.
 
 use std::collections::HashMap;
 use std::error::Error;
