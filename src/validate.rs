@@ -49,13 +49,13 @@ pub fn validate(type_def: &TypeDef, value: &str) -> Result<Option<String>, TypeE
             let max = parse_i64(type_def.args.get(1), "range max")?;
             let number = value
                 .parse::<i64>()
-                .map_err(|_| TypeError::Invalid(format!("expected integer, got {value}")))?;
+                .map_err(|_| TypeError::Invalid("expected an integer".to_string()))?;
 
             if number >= min && number <= max {
                 Ok(None)
             } else {
                 Err(TypeError::Invalid(format!(
-                    "expected {min}..{max}, got {number}"
+                    "expected a value in {min}..{max}"
                 )))
             }
         }
@@ -65,7 +65,7 @@ pub fn validate(type_def: &TypeDef, value: &str) -> Result<Option<String>, TypeE
             let regex = Regex::new(pattern).map_err(|e| TypeError::Invalid(e.to_string()))?;
             let caps = regex
                 .captures_whole(value)
-                .ok_or_else(|| TypeError::Invalid(format!("does not match /{pattern}/")))?;
+                .ok_or_else(|| TypeError::Invalid(format!("expected a match for /{pattern}/")))?;
 
             Ok(Some(caps.expand(template)))
         }

@@ -95,8 +95,29 @@ barg help
 barg help run
 ```
 
-Help uses the `barg.sh` palette and honors `BARG_COLOR_PALETTE`
-(`acc:cmd:req:err:str:any` SGR codes) and `NO_COLOR`.
+### Colors
+
+Help and every error message share one palette and one `colorize` pass. The
+palette matches `barg.sh` and can be overridden with `BARG_COLOR_PALETTE`
+(`acc:cmd:req:err:str:any` SGR codes).
+
+Color is enabled automatically when stderr is a terminal and can be controlled
+with the usual environment variables:
+
+| Variable | Effect |
+| --- | --- |
+| `NO_COLOR` (any value) | Disable color |
+| `CLICOLOR=0` | Disable color |
+| `TERM=dumb` | Disable color |
+| `CLICOLOR_FORCE` (non-zero) | Force color even when piped |
+
+Errors are rendered as `ERROR: <program> -> <kind>... <message>` followed by an
+optional `help:` hint, for example:
+
+```text
+ERROR: forge -> Unknown flag... --job is not a recognized option
+help: did you mean --jobs?
+```
 
 ## Schema
 

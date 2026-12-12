@@ -6,5 +6,6 @@ pub mod help_spec;
 pub mod hydrate;
 pub mod parser;
 pub mod regex;
+pub mod report;
 pub mod types;
 pub mod validate;

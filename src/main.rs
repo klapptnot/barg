@@ -1,15 +1,17 @@
 use barg::command::Command;
 use barg::completion::{complete, to_nu_json, to_tsv};
-use barg::emitter::{Format, emit};
-use barg::help::{HelpConfig, missing_subcommand_error, render_help};
+use barg::emitter::{Format, Value as EmitterValue, emit};
+use barg::help::{HelpConfig, colorize, command_path, escape_braces, render_help, usage_line};
 use barg::help_spec::{HelpSpec, ShapeSpec, SubcommandSpec};
-use barg::hydrate::hydrate;
+use barg::hydrate::{HydrateError, hydrate};
 use barg::parser::{Parser, Source};
+use barg::report::{self, RenderConfig};
 use barg::types::StringPool;
 use memmap2::Mmap;
 use std::env;
 use std::fs::File;
 use std::io::{self, Read};
+use std::path::Path;
 use std::process::ExitCode;
 
 enum Mode {
@@ -24,25 +26,46 @@ enum CompFormat {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let config = RenderConfig::from_env();
+    let program = cli_program_name();
+
+    match run(&config) {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("{err}");
-            ExitCode::FAILURE
+            if report::emit_schema_error(&*err, &config.palette) {
+                ExitCode::FAILURE
+            } else if let Some(runtime) = err.downcast_ref::<report::RuntimeError>() {
+                runtime.emit(&config.palette);
+                ExitCode::from(2)
+            } else {
+                report::emit_error(&*err, &program, &config.palette);
+                ExitCode::FAILURE
+            }
         }
     }
 }
 
-fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
+fn cli_program_name() -> String {
+    env::args()
+        .next()
+        .and_then(|arg| {
+            Path::new(&arg)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "barg".to_string())
+}
+
+fn run(config: &RenderConfig) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
 
     if args.len() < 2 {
-        print_usage();
+        print_usage(config);
         return Ok(ExitCode::FAILURE);
     }
 
     if args[1] == "help" {
-        return help_mode(&args);
+        return help_mode(&args, config);
     }
 
     if args[1] == "version" {
@@ -52,7 +75,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let (mode, spec_index) = parse_mode(&args[1])?;
 
     if spec_index >= args.len() {
-        print_usage();
+        print_usage(config);
         return Ok(ExitCode::FAILURE);
     }
 
@@ -66,7 +89,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
 
     if let Err(errors) = command.validate(source_name(spec_path)) {
         for error in errors {
-            eprintln!("{error}");
+            report::emit_schema_error(&error, &config.palette);
         }
         return Ok(ExitCode::FAILURE);
     }
@@ -86,26 +109,103 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             Ok(ExitCode::SUCCESS)
         }
         Mode::Run(format) => {
-            let config = HelpConfig {
+            let help_config = HelpConfig {
                 program: help_spec.program.clone(),
-                color: env::var_os("NO_COLOR").is_none(),
+                color: config.color,
             };
 
             let path = resolve_path(&help_spec, user_args);
-            let wants_help = user_args.iter().any(|arg| arg == "-h" || arg == "--help");
+            let current_spec = spec_at(&help_spec, &path);
+            let command_path = command_path(&help_spec.program, &path);
+            let help_flag = current_spec.help.as_ref();
+            let wants_help = help_flag.is_some_and(|help| {
+                user_args.iter().any(|arg| {
+                    help.short.is_some_and(|short| arg == &format!("-{short}"))
+                        || help
+                            .long
+                            .as_ref()
+                            .is_some_and(|long| arg == &format!("--{long}"))
+                })
+            });
 
-            if wants_help && help_spec.help_enabled {
-                print!("{}", render_help(&help_spec, &path, &config)?);
+            if wants_help && help_flag.is_some_and(|help| help.ident.is_none()) {
+                print!("{}", render_help(&help_spec, &path, &help_config)?);
                 return Ok(ExitCode::SUCCESS);
             }
 
-            if path.is_empty() && help_spec.subcommand_required && !help_spec.subcommands.is_empty()
-            {
-                eprintln!("{}", missing_subcommand_error(&help_spec, &config));
-                return Ok(ExitCode::FAILURE);
+            if current_spec.subcommand_required && !current_spec.subcommands.is_empty() {
+                let next = user_args.get(path.len());
+
+                if let Some(token) = next.filter(|arg| !arg.starts_with('-')) {
+                    let candidates: Vec<String> = current_spec
+                        .subcommands
+                        .iter()
+                        .map(|subcommand| subcommand.name.clone())
+                        .collect();
+                    let suggestion = report::closest(token, &candidates);
+
+                    report::RuntimeError {
+                        message: format!("unrecognized subcommand '{token}'"),
+                        detail: None,
+                        tip: suggestion.map(|suggestion| {
+                            format!("a similar subcommand exists: '{suggestion}'")
+                        }),
+                        usage: Some(usage_line(current_spec, &help_spec.program, &path)),
+                        hint: report::help_hint(current_spec, &command_path),
+                    }
+                    .emit(&config.palette);
+                    return Ok(ExitCode::from(2));
+                }
+
+                report::RuntimeError {
+                    message: "missing subcommand".to_string(),
+                    detail: None,
+                    tip: None,
+                    usage: Some(usage_line(current_spec, &help_spec.program, &path)),
+                    hint: report::commands_hint(current_spec, &command_path),
+                }
+                .emit(&config.palette);
+                return Ok(ExitCode::from(2));
             }
 
-            let result = hydrate(&command, user_args)?;
+            let mut hydrate_args: Vec<String> = user_args.to_vec();
+            if let Some(help) = help_flag.filter(|help| wants_help && help.ident.is_some()) {
+                hydrate_args.retain(|arg| {
+                    !(help.short.is_some_and(|short| arg == &format!("-{short}"))
+                        || help
+                            .long
+                            .as_ref()
+                            .is_some_and(|long| arg == &format!("--{long}")))
+                });
+            }
+
+            let mut result = match hydrate(&command, &hydrate_args) {
+                Ok(result) => result,
+                Err(HydrateError::UnknownType(name)) => {
+                    let text = format!(
+                        "{{err}}error:{{r}} unknown type '{}'\n{{acc}}help:{{r}} define it with `def {}: ...`",
+                        escape_braces(&name),
+                        escape_braces(&name)
+                    );
+                    eprintln!("{}", colorize(&text, &config.palette));
+                    return Ok(ExitCode::FAILURE);
+                }
+                Err(error) => {
+                    report::runtime_error_from_hydrate(
+                        &error,
+                        current_spec,
+                        &help_spec.program,
+                        &path,
+                    )
+                    .emit(&config.palette);
+                    return Ok(ExitCode::from(2));
+                }
+            };
+
+            if let Some(ident) = help_flag.and_then(|help| help.ident.as_ref()) {
+                result.insert(ident.clone(), EmitterValue::Scalar("true".to_string()));
+            }
+
             print!("{}", emit(format, &result));
 
             Ok(ExitCode::SUCCESS)
@@ -113,10 +213,13 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     }
 }
 
-fn help_mode(args: &[String]) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    let config = HelpConfig {
+fn help_mode(
+    args: &[String],
+    config: &RenderConfig,
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let help_config = HelpConfig {
         program: "barg".to_string(),
-        color: env::var_os("NO_COLOR").is_none(),
+        color: config.color,
     };
     let spec = cli_help_spec();
     let path: Vec<&str> = match args.get(2).map(String::as_str) {
@@ -127,14 +230,13 @@ fn help_mode(args: &[String]) -> Result<ExitCode, Box<dyn std::error::Error>> {
         _ => Vec::new(),
     };
 
-    print!("{}", render_help(&spec, &path, &config)?);
+    print!("{}", render_help(&spec, &path, &help_config)?);
     Ok(ExitCode::SUCCESS)
 }
 
-fn print_usage() {
-    eprintln!("Usage: barg [run:<fmt>|comp:<fmt>] <file|-> [args...]");
-    eprintln!("       barg version");
-    eprintln!("       barg help [run|comp|version|help]");
+fn print_usage(config: &RenderConfig) {
+    let text = "{err}Usage:{r} barg [run:<fmt>|comp:<fmt>] <file|-> [args...]\n       barg version\n       barg help [run|comp|version|help]";
+    eprintln!("{}", colorize(text, &config.palette));
 }
 
 fn load_source(spec_path: &str) -> Result<Source, Box<dyn std::error::Error>> {
@@ -143,9 +245,34 @@ fn load_source(spec_path: &str) -> Result<Source, Box<dyn std::error::Error>> {
         io::stdin().read_to_string(&mut input)?;
         Ok(Source::from_string(input))
     } else {
-        let file = File::open(spec_path)?;
-        let mmap = unsafe { Mmap::map(&file)? };
-        Ok(Source::from_mmap(mmap)?)
+        let file = File::open(spec_path).map_err(|error| {
+            Box::new(
+                report::Diagnostic::error(
+                    "barg",
+                    "Cannot open schema",
+                    format!("{}: {error}", escape_braces(spec_path)),
+                )
+                .with_help("check that the path exists and is readable"),
+            ) as Box<dyn std::error::Error>
+        })?;
+        let mmap = unsafe { Mmap::map(&file) }.map_err(|error| {
+            Box::new(report::Diagnostic::error(
+                "barg",
+                "Cannot read schema",
+                format!("{}: {error}", escape_braces(spec_path)),
+            )) as Box<dyn std::error::Error>
+        })?;
+
+        Source::from_mmap(mmap).map_err(|error| {
+            Box::new(
+                report::Diagnostic::error(
+                    "barg",
+                    "Invalid schema",
+                    format!("{}: {error}", escape_braces(spec_path)),
+                )
+                .with_help("the schema must be valid UTF-8"),
+            ) as Box<dyn std::error::Error>
+        })
     }
 }
 
@@ -169,7 +296,7 @@ fn cli_help_spec() -> HelpSpec {
             variadic: Some("args".to_string()),
             ..Default::default()
         }),
-        help_enabled: false,
+        help: None,
         subcommand_required: true,
         subcommands: vec![
             SubcommandSpec {
@@ -241,21 +368,67 @@ fn parse_mode(arg: &str) -> Result<(Mode, usize), Box<dyn std::error::Error>> {
         let format = if format.is_empty() {
             Format::Json
         } else {
-            Format::parse(format)?
+            Format::parse(format).map_err(|_| report::RuntimeError {
+                message: format!("unknown output format '{format}'"),
+                detail: Some("expected one of: bash3, bash4, python3, json".to_string()),
+                tip: None,
+                usage: None,
+                hint: Some("For more information, try 'barg help'.".to_string()),
+            })?
         };
 
         Ok((Mode::Run(format), 2))
     } else if let Some(format) = arg.strip_prefix("comp:") {
         let format = match format {
-            "" | "tsv" | "tsvcomp" => CompFormat::Tsv,
-            "nu" | "nucomp" => CompFormat::Nu,
-            _ => return Err(format!("unknown completion format: {format}").into()),
+            "" => {
+                return Err(Box::new(report::RuntimeError {
+                    message: "expected a format for 'comp'".to_string(),
+                    detail: Some("expected one of: tsv, nu".to_string()),
+                    tip: None,
+                    usage: None,
+                    hint: Some("For more information, try 'barg help'.".to_string()),
+                }));
+            }
+            "tsv" => CompFormat::Tsv,
+            "nu" => CompFormat::Nu,
+            other => {
+                return Err(Box::new(report::RuntimeError {
+                    message: format!("unknown completion format '{other}'"),
+                    detail: Some("expected one of: tsv, nu".to_string()),
+                    tip: None,
+                    usage: None,
+                    hint: Some("For more information, try 'barg help'.".to_string()),
+                }));
+            }
         };
 
         Ok((Mode::Comp(format), 2))
+    } else if arg == "run" {
+        Ok((Mode::Run(Format::Json), 2))
+    } else if arg == "comp" {
+        Err(Box::new(report::RuntimeError {
+            message: "expected a format for 'comp'".to_string(),
+            detail: Some("expected one of: tsv, nu".to_string()),
+            tip: None,
+            usage: None,
+            hint: Some("For more information, try 'barg help'.".to_string()),
+        }))
     } else {
         Ok((Mode::Run(Format::Json), 1))
     }
+}
+
+/// Resolve the `HelpSpec` for a subcommand chain.
+fn spec_at<'a>(root: &'a HelpSpec, path: &[&str]) -> &'a HelpSpec {
+    let mut spec = root;
+
+    for segment in path {
+        if let Some(subcommand) = spec.subcommands.iter().find(|sub| sub.name == *segment) {
+            spec = &subcommand.help;
+        }
+    }
+
+    spec
 }
 
 /// Walk the leading subcommand chain from `args`. Commands stack at the left

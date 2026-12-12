@@ -9,13 +9,14 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 
-use crate::command::{Command, Parameter, SwitchGroup, TypeDef};
+use crate::command::{Command, HelpBinding, Parameter, SwitchGroup, TypeDef, ValueType};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HelpSpec {
     pub program: String,
     pub summary: Option<String>,
-    pub help_enabled: bool,
+    /// The scope's help flag; `None` means no help flag (`help -`).
+    pub help: Option<HelpFlagSpec>,
     pub subcommand_required: bool,
     pub show_defaults: bool,
     pub epilog: Option<String>,
@@ -23,6 +24,14 @@ pub struct HelpSpec {
     pub subcommands: Vec<SubcommandSpec>,
     pub options: Vec<OptionSpec>,
     pub switches: Vec<SwitchSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelpFlagSpec {
+    pub short: Option<char>,
+    pub long: Option<String>,
+    pub ident: Option<String>,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -60,12 +69,15 @@ pub enum ValueCompletion {
     #[default]
     None,
     Values(Vec<String>),
+    /// Complete running process IDs, with the command line as the description.
+    Pids,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitchSpec {
     pub name: Option<String>,
     pub label: Option<String>,
+    pub required: bool,
     pub args: Vec<SwitchArgSpec>,
 }
 
@@ -79,7 +91,7 @@ pub struct SwitchArgSpec {
 impl HelpSpec {
     /// Flatten a parsed `Command` tree into a serializable help model.
     pub fn from_command(command: &Command<'_>) -> Self {
-        Self::from_command_with_types(command, &HashMap::new(), &[], &[])
+        Self::from_command_with_types(command, &HashMap::new(), &[], &[], None)
     }
 
     fn from_command_with_types(
@@ -87,6 +99,7 @@ impl HelpSpec {
         inherited: &HashMap<&str, TypeDef<'_>>,
         inherited_pinned_options: &[&Parameter<'_>],
         inherited_pinned_switches: &[&SwitchGroup<'_>],
+        inherited_help: Option<&HelpBinding<'_>>,
     ) -> Self {
         let mut types: HashMap<&str, TypeDef<'_>> = inherited.clone();
         for (name, type_def) in &command.types {
@@ -95,6 +108,29 @@ impl HelpSpec {
 
         let scope = command.scope(inherited_pinned_options, inherited_pinned_switches);
         let meta = command.meta.as_ref();
+
+        let help_binding = match command.help.as_ref() {
+            Some(help) => *help,
+            None => match inherited_help {
+                Some(help) => *help,
+                None => HelpBinding::builtin(),
+            },
+        };
+        let help = if help_binding.disabled {
+            None
+        } else {
+            Some(HelpFlagSpec {
+                short: help_binding.short,
+                long: help_binding.long.map(str::to_string),
+                ident: help_binding.ident.map(str::to_string),
+                text: help_binding.text.to_string(),
+            })
+        };
+        let child_help = if command.help_pinned {
+            command.help.as_ref()
+        } else {
+            inherited_help
+        };
 
         let mut subcommands: Vec<SubcommandSpec> = command
             .commands
@@ -106,6 +142,7 @@ impl HelpSpec {
                     &types,
                     &scope.pinned_options,
                     &scope.pinned_switches,
+                    child_help,
                 ),
             })
             .collect();
@@ -128,20 +165,24 @@ impl HelpSpec {
                 required: param.required,
                 default: param.def.map(str::to_string),
                 desc: param.desc.map(str::to_string),
-                value_completion: param
-                    .type_ref
-                    .and_then(|name| types.get(name))
-                    .filter(|type_def| type_def.kind == "enum")
-                    .map(|type_def| {
-                        ValueCompletion::Values(
-                            type_def
-                                .args
-                                .iter()
-                                .map(|value| value.to_string())
-                                .collect(),
-                        )
-                    })
-                    .unwrap_or(ValueCompletion::None),
+                value_completion: if param.r#type == Some(ValueType::Pid) {
+                    ValueCompletion::Pids
+                } else {
+                    param
+                        .type_ref
+                        .and_then(|name| types.get(name))
+                        .filter(|type_def| type_def.kind == "enum")
+                        .map(|type_def| {
+                            ValueCompletion::Values(
+                                type_def
+                                    .args
+                                    .iter()
+                                    .map(|value| value.to_string())
+                                    .collect(),
+                            )
+                        })
+                        .unwrap_or(ValueCompletion::None)
+                },
             })
             .collect();
         options.sort_by_cached_key(option_sort_key);
@@ -152,6 +193,7 @@ impl HelpSpec {
             .map(|group| SwitchSpec {
                 name: group.name.map(str::to_string),
                 label: group.label.map(str::to_string),
+                required: group.required,
                 args: group
                     .args
                     .iter()
@@ -168,7 +210,7 @@ impl HelpSpec {
         Self {
             program: command.name.to_string(),
             summary: meta.and_then(|meta| meta.desc).map(str::to_string),
-            help_enabled: meta.map(|meta| meta.help_enabled).unwrap_or(true),
+            help,
             subcommand_required: meta.map(|meta| meta.subcommand_required).unwrap_or(false),
             show_defaults: meta.map(|meta| meta.show_defaults).unwrap_or(false),
             epilog: meta.and_then(|meta| meta.epilog).map(str::to_string),
@@ -229,7 +271,16 @@ impl HelpSpec {
     fn encode_into(&self, encoder: &mut Encoder) {
         encoder.string(&self.program);
         encoder.opt_string(self.summary.as_deref());
-        encoder.bool(self.help_enabled);
+        match &self.help {
+            Some(help) => {
+                encoder.bool(true);
+                encoder.opt_char(help.short);
+                encoder.opt_string(help.long.as_deref());
+                encoder.opt_string(help.ident.as_deref());
+                encoder.string(&help.text);
+            }
+            None => encoder.bool(false),
+        }
         encoder.bool(self.subcommand_required);
         encoder.bool(self.show_defaults);
         encoder.opt_string(self.epilog.as_deref());
@@ -282,6 +333,7 @@ impl HelpSpec {
         for switch in &self.switches {
             encoder.opt_string(switch.name.as_deref());
             encoder.opt_string(switch.label.as_deref());
+            encoder.bool(switch.required);
             encoder.u32(switch.args.len() as u32);
             for arg in &switch.args {
                 encoder.opt_char(arg.short);
@@ -294,7 +346,16 @@ impl HelpSpec {
     fn decode_from(decoder: &mut Decoder<'_>) -> Result<Self, HelpSpecError> {
         let program = decoder.string()?;
         let summary = decoder.opt_string()?;
-        let help_enabled = decoder.bool()?;
+        let help = if decoder.bool()? {
+            Some(HelpFlagSpec {
+                short: decoder.opt_char()?,
+                long: decoder.opt_string()?,
+                ident: decoder.opt_string()?,
+                text: decoder.string()?,
+            })
+        } else {
+            None
+        };
         let subcommand_required = decoder.bool()?;
         let show_defaults = decoder.bool()?;
         let epilog = decoder.opt_string()?;
@@ -365,6 +426,7 @@ impl HelpSpec {
         for _ in 0..switch_count {
             let name = decoder.opt_string()?;
             let label = decoder.opt_string()?;
+            let required = decoder.bool()?;
             let arg_count = decoder.u32()? as usize;
             let mut args = Vec::with_capacity(arg_count);
             for _ in 0..arg_count {
@@ -374,13 +436,18 @@ impl HelpSpec {
                     desc: decoder.opt_string()?,
                 });
             }
-            switches.push(SwitchSpec { name, label, args });
+            switches.push(SwitchSpec {
+                name,
+                label,
+                required,
+                args,
+            });
         }
 
         Ok(Self {
             program,
             summary,
-            help_enabled,
+            help,
             subcommand_required,
             show_defaults,
             epilog,
@@ -433,9 +500,13 @@ pub enum HelpSpecError {
 impl fmt::Display for HelpSpecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            HelpSpecError::UnexpectedEof => write!(f, "unexpected end of help spec"),
+            HelpSpecError::UnexpectedEof => {
+                write!(f, "unexpected end of help spec (the binary is truncated)")
+            }
             HelpSpecError::InvalidUtf8 => write!(f, "invalid UTF-8 in help spec"),
-            HelpSpecError::InvalidBool(value) => write!(f, "invalid boolean tag {value}"),
+            HelpSpecError::InvalidBool(value) => {
+                write!(f, "invalid boolean tag {value} (expected 0 or 1)")
+            }
             HelpSpecError::InvalidChar(value) => write!(f, "invalid char code {value}"),
             HelpSpecError::InvalidValueCompletion(value) => {
                 write!(f, "invalid value completion tag {value}")
@@ -512,6 +583,7 @@ impl Encoder {
                     self.string(value);
                 }
             }
+            ValueCompletion::Pids => self.u8(2),
         }
     }
 }
@@ -600,6 +672,7 @@ impl<'a> Decoder<'a> {
                 }
                 Ok(ValueCompletion::Values(values))
             }
+            2 => Ok(ValueCompletion::Pids),
             other => Err(HelpSpecError::InvalidValueCompletion(other)),
         }
     }
@@ -646,6 +719,26 @@ mod tests {
             let decoded = HelpSpec::decode(&encoded).unwrap();
             assert_eq!(original, decoded);
         });
+    }
+
+    #[test]
+    fn round_trips_pid_completion() {
+        let spec = HelpSpec {
+            program: "demo".to_string(),
+            options: vec![OptionSpec {
+                short: None,
+                long: Some("pid".to_string()),
+                type_name: "pid".to_string(),
+                required: false,
+                default: None,
+                desc: None,
+                value_completion: ValueCompletion::Pids,
+            }],
+            ..Default::default()
+        };
+
+        let decoded = HelpSpec::decode(&spec.encode()).unwrap();
+        assert_eq!(decoded, spec);
     }
 
     #[test]
