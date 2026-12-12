@@ -474,6 +474,20 @@ impl fmt::Display for ScopeError {
 
 impl Error for ScopeError {}
 
+struct FlagEntry<'a> {
+    short: Option<char>,
+    long: Option<&'a str>,
+    line: usize,
+    inherited: bool,
+    label: Option<&'a str>,
+}
+
+struct KeyEntry<'a> {
+    label: &'a str,
+    line: usize,
+    inherited: bool,
+}
+
 impl<'a> Command<'a> {
     pub fn scope(
         &'a self,
@@ -526,7 +540,7 @@ impl<'a> Command<'a> {
         }
     }
 
-    pub fn validate(&self, source: &str) -> Result<(), Vec<ScopeError>> {
+    pub fn validate(&'a self, source: &str) -> Result<(), Vec<ScopeError>> {
         let mut errors = Vec::new();
         self.validate_command(source, &[], &[], &[], &mut errors);
 
@@ -538,7 +552,7 @@ impl<'a> Command<'a> {
     }
 
     fn validate_command(
-        &self,
+        &'a self,
         source: &str,
         path: &[&str],
         inherited_pinned_options: &[&'a Parameter<'a>],
@@ -576,19 +590,87 @@ impl<'a> Command<'a> {
             }
         }
 
-        let inherited_after_unpin: Vec<&'a Parameter<'a>> = inherited_pinned_options
-            .iter()
-            .filter(|pinned| {
-                !self
-                    .unpins
-                    .iter()
-                    .any(|(key, _)| Some(*key) == pinned.label)
-            })
-            .copied()
-            .collect();
+        let mut flags: Vec<FlagEntry<'a>> = Vec::new();
 
-        for own in self.options.values() {
-            for pinned in &inherited_after_unpin {
+        for param in &scope.options {
+            let param = *param;
+            flags.push(FlagEntry {
+                short: param.short,
+                long: param.long,
+                line: param.line,
+                inherited: inherited_pinned_options
+                    .iter()
+                    .any(|pinned| std::ptr::eq(*pinned, param)),
+                label: param.label,
+            });
+        }
+
+        for group in &scope.switches {
+            let group = *group;
+            let inherited = inherited_pinned_switches
+                .iter()
+                .any(|pinned| std::ptr::eq(*pinned, group));
+
+            for arg in &group.args {
+                flags.push(FlagEntry {
+                    short: arg.short,
+                    long: arg.long,
+                    line: group.line,
+                    inherited,
+                    label: group.label,
+                });
+            }
+        }
+
+        for i in 0..flags.len() {
+            for j in (i + 1)..flags.len() {
+                let a = &flags[i];
+                let b = &flags[j];
+
+                if a.inherited && b.inherited {
+                    continue;
+                }
+
+                if !a.inherited && !b.inherited {
+                    if let Some(short) = a.short
+                        && Some(short) == b.short
+                    {
+                        errors.push(ScopeError {
+                            kind: "Duplicate option",
+                            source: source.to_string(),
+                            line: a.line,
+                            message: format!(
+                                "short `-{short}` in `{path_str}` is already used on line {}",
+                                b.line
+                            ),
+                            help: Some(
+                                "rename one of the options or remove the duplicate".to_string(),
+                            ),
+                        });
+                    }
+
+                    if let Some(long) = a.long
+                        && Some(long) == b.long
+                    {
+                        errors.push(ScopeError {
+                            kind: "Duplicate option",
+                            source: source.to_string(),
+                            line: a.line,
+                            message: format!(
+                                "long `--{long}` in `{path_str}` is already used on line {}",
+                                b.line
+                            ),
+                            help: Some(
+                                "rename one of the options or remove the duplicate".to_string(),
+                            ),
+                        });
+                    }
+
+                    continue;
+                }
+
+                let (own, pinned) = if a.inherited { (b, a) } else { (a, b) };
+
                 let collision = if let Some(short) = own.short
                     && Some(short) == pinned.short
                 {
@@ -597,10 +679,6 @@ impl<'a> Command<'a> {
                     && Some(long) == pinned.long
                 {
                     Some(format!("long `--{long}`"))
-                } else if let Some(label) = own.label
-                    && Some(label) == pinned.label
-                {
-                    Some(format!("key `{label}`"))
                 } else {
                     None
                 };
@@ -624,57 +702,70 @@ impl<'a> Command<'a> {
             }
         }
 
-        for i in 0..scope.options.len() {
-            for j in (i + 1)..scope.options.len() {
-                let a = scope.options[i];
-                let b = scope.options[j];
+        let mut keys: Vec<KeyEntry<'a>> = Vec::new();
 
-                // Own-vs-pinned collisions are reported above with an `unpin` hint.
-                let inherited = inherited_pinned_options
-                    .iter()
-                    .any(|pinned| std::ptr::eq(*pinned, a) || std::ptr::eq(*pinned, b));
+        for param in &scope.options {
+            let param = *param;
+            if let Some(label) = param.label {
+                keys.push(KeyEntry {
+                    label,
+                    line: param.line,
+                    inherited: inherited_pinned_options
+                        .iter()
+                        .any(|pinned| std::ptr::eq(*pinned, param)),
+                });
+            }
+        }
 
-                if inherited {
+        for group in &scope.switches {
+            let group = *group;
+            if let Some(label) = group.label {
+                keys.push(KeyEntry {
+                    label,
+                    line: group.line,
+                    inherited: inherited_pinned_switches
+                        .iter()
+                        .any(|pinned| std::ptr::eq(*pinned, group)),
+                });
+            }
+        }
+
+        for i in 0..keys.len() {
+            for j in (i + 1)..keys.len() {
+                let a = &keys[i];
+                let b = &keys[j];
+
+                if a.inherited && b.inherited {
                     continue;
                 }
 
-                if a.short.is_some() && a.short == b.short {
-                    errors.push(ScopeError {
-                        kind: "Duplicate option",
-                        source: source.to_string(),
-                        line: a.line,
-                        message: format!(
-                            "`-{}` in `{path_str}` is already used on line {}",
-                            a.short.unwrap(),
-                            b.line
-                        ),
-                        help: Some("rename one of the options or remove the duplicate".to_string()),
-                    });
+                if a.label != b.label {
+                    continue;
                 }
 
-                if a.long.is_some() && a.long == b.long {
+                if a.inherited || b.inherited {
+                    let (own, pinned) = if a.inherited { (b, a) } else { (a, b) };
                     errors.push(ScopeError {
-                        kind: "Duplicate option",
+                        kind: "Conflicting option",
                         source: source.to_string(),
-                        line: a.line,
+                        line: own.line,
                         message: format!(
-                            "`--{}` in `{path_str}` is already used on line {}",
-                            a.long.unwrap(),
-                            b.line
+                            "key `{}` in `{path_str}` collides with pinned key `{}` (line {})",
+                            own.label, pinned.label, pinned.line
                         ),
-                        help: Some("rename one of the options or remove the duplicate".to_string()),
+                        help: Some(format!(
+                            "add `unpin {}` to `{path_str}` before redeclaring it",
+                            pinned.label
+                        )),
                     });
-                }
-
-                if a.label.is_some() && a.label == b.label {
+                } else {
                     errors.push(ScopeError {
                         kind: "Duplicate output variable",
                         source: source.to_string(),
                         line: a.line,
                         message: format!(
                             "output variable `{}` in `{path_str}` is already used on line {}",
-                            a.label.unwrap(),
-                            b.line
+                            a.label, b.line
                         ),
                         help: Some("use a unique `=> NAME` for each option".to_string()),
                     });
@@ -1112,6 +1203,31 @@ mod tests {
 
         with_parsed(spec, |command| {
             assert!(command.validate("test").is_ok());
+        });
+    }
+
+    #[test]
+    fn switch_arg_collides_with_pinned_option() {
+        let spec = r#"{
+            meta { name: "demo" }
+            pin let r/root-opt :pid "" => ROOT_OPT "Root option"
+            command "users" {
+                set switch "mode" => USER_MODE {
+                    r/remove: "remove" "Remove from DB"
+                }
+            }
+        }"#;
+
+        with_parsed(spec, |command| {
+            let errors = command.validate("test").unwrap_err();
+
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].message.contains("short `-r`"));
+            assert!(
+                errors[0]
+                    .message
+                    .contains("collides with pinned `--root-opt`")
+            );
         });
     }
 

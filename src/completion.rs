@@ -213,10 +213,16 @@ pub fn complete(root: &HelpSpec, args: &[String]) -> Vec<Completion> {
     }
 
     for switch in switches {
+        // Once one variant of a switch group is used, the rest are not valid.
+        if switch
+            .args
+            .iter()
+            .any(|arg| is_used(args, arg.short, arg.long.as_deref()))
+        {
+            continue;
+        }
+
         for arg in &switch.args {
-            if is_used(args, arg.short, arg.long.as_deref()) {
-                continue;
-            }
             push_switch_completions(switch, arg, curr, &mut long_opts, &mut short_opts);
         }
     }
@@ -596,7 +602,7 @@ fn json_escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::help_spec::{OptionSpec, SubcommandSpec};
+    use crate::help_spec::{OptionSpec, SubcommandSpec, SwitchArgSpec, SwitchSpec};
 
     fn subcommand(name: &str, summary: &str) -> SubcommandSpec {
         SubcommandSpec {
@@ -844,6 +850,50 @@ mod tests {
             let help_spec = HelpSpec::from_command(command);
             assert_eq!(help_spec.options[0].value_completion, ValueCompletion::Pids);
         });
+    }
+
+    fn switch_spec() -> HelpSpec {
+        HelpSpec {
+            program: "demo".to_string(),
+            switches: vec![SwitchSpec {
+                name: Some("mode".to_string()),
+                label: Some("MODE".to_string()),
+                required: false,
+                args: vec![
+                    SwitchArgSpec {
+                        short: Some('a'),
+                        long: Some("analize".to_string()),
+                        desc: Some("Analize DB".to_string()),
+                    },
+                    SwitchArgSpec {
+                        short: Some('d'),
+                        long: Some("dump".to_string()),
+                        desc: Some("Dump DB".to_string()),
+                    },
+                ],
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn shows_switch_variants_before_selection() {
+        let completions = complete(&switch_spec(), &[String::new()]);
+        let values: Vec<&str> = completions.iter().map(|c| c.value.as_str()).collect();
+
+        assert!(values.contains(&"--analize"));
+        assert!(values.contains(&"--dump"));
+    }
+
+    #[test]
+    fn hides_switch_siblings_after_selection() {
+        let completions = complete(&switch_spec(), &["--analize".to_string(), String::new()]);
+        let values: Vec<&str> = completions.iter().map(|c| c.value.as_str()).collect();
+
+        assert!(!values.contains(&"--analize"));
+        assert!(!values.contains(&"--dump"));
+        assert!(!values.contains(&"-a"));
+        assert!(!values.contains(&"-d"));
     }
 
     #[test]
