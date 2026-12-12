@@ -9,7 +9,9 @@
 //! nothing, which is the fixed `barg.sh` behavior. [`ValueCompletion`] is the
 //! extension point for future schema features (sets, ranges, custom providers).
 
-use crate::help_spec::{HelpSpec, OptionSpec, SwitchArgSpec, SwitchSpec, ValueCompletion};
+use crate::help_spec::{
+    HelpFlagSpec, HelpSpec, OptionSpec, SwitchArgSpec, SwitchSpec, ValueCompletion,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompletionKind {
@@ -17,6 +19,7 @@ pub enum CompletionKind {
     Optional,
     Required,
     Value,
+    Pid,
 }
 
 impl CompletionKind {
@@ -26,6 +29,7 @@ impl CompletionKind {
             CompletionKind::Optional => 1,
             CompletionKind::Required => 2,
             CompletionKind::Value => 3,
+            CompletionKind::Pid => 3,
         }
     }
 
@@ -35,6 +39,7 @@ impl CompletionKind {
             CompletionKind::Optional => "xterm_lightsteelblue",
             CompletionKind::Required => "xterm_hotpinka",
             CompletionKind::Value => "xterm_plum2",
+            CompletionKind::Pid => "xterm_plum2",
         }
     }
 }
@@ -42,15 +47,21 @@ impl CompletionKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Completion {
     pub value: String,
+    /// Text shown in the completion menu. Defaults to `value` when `None`.
+    pub display: Option<String>,
     pub kind: CompletionKind,
     pub type_label: String,
     pub description: String,
 }
 
 impl Completion {
+    fn display(&self) -> &str {
+        self.display.as_deref().unwrap_or(&self.value)
+    }
+
     fn tsv_description(&self) -> String {
         match self.kind {
-            CompletionKind::Subcommand => self.description.clone(),
+            CompletionKind::Subcommand | CompletionKind::Pid => self.description.clone(),
             CompletionKind::Value => format!("{:>11} {}", self.type_label, self.description),
             CompletionKind::Optional | CompletionKind::Required => {
                 format!("{:<10} {}", self.type_label, self.description)
@@ -86,7 +97,7 @@ pub fn to_nu_json(completions: &[Completion]) -> String {
         out.push_str(&format!(
             "{{\"value\":\"{} \", \"display\": \"{}\", \"description\": \"{}\", \"style\": {{\"fg\": \"{}\"}}}}",
             json_escape(&completion.value),
-            json_escape(&completion.value),
+            json_escape(completion.display()),
             json_escape(&completion.tsv_description()),
             completion.kind.nu_color()
         ));
@@ -147,6 +158,7 @@ pub fn complete(root: &HelpSpec, args: &[String]) -> Vec<Completion> {
             .filter(|subcommand| subcommand.name.starts_with(curr))
             .map(|subcommand| Completion {
                 value: subcommand.name.clone(),
+                display: None,
                 kind: CompletionKind::Subcommand,
                 type_label: String::new(),
                 description: subcommand.help.summary.clone().unwrap_or_default(),
@@ -155,8 +167,10 @@ pub fn complete(root: &HelpSpec, args: &[String]) -> Vec<Completion> {
     }
 
     if spec.subcommand_required && !selected_subcommand {
-        if spec.help_enabled && curr.starts_with('-') {
-            return help_completions(curr);
+        if let Some(help) = &spec.help
+            && curr.starts_with('-')
+        {
+            return help_completions(help, curr);
         }
         return Vec::new();
     }
@@ -207,8 +221,8 @@ pub fn complete(root: &HelpSpec, args: &[String]) -> Vec<Completion> {
         }
     }
 
-    if spec.help_enabled {
-        push_help_completions(curr, &mut long_opts, &mut short_opts);
+    if let Some(help) = &spec.help {
+        push_help_completions(help, curr, &mut long_opts, &mut short_opts);
     }
 
     long_opts.extend(short_opts);
@@ -239,6 +253,7 @@ fn complete_shape(spec: &HelpSpec, position: usize, curr: &str) -> Option<Vec<Co
             .filter(|value| value.to_lowercase().starts_with(&curr))
             .map(|value| Completion {
                 value: value.clone(),
+                display: None,
                 kind: CompletionKind::Value,
                 type_label: "*set".to_string(),
                 description: format!("value for {type_name}"),
@@ -276,13 +291,121 @@ fn complete_values(option: &OptionSpec, prev: &str, curr: &str) -> Vec<Completio
                 .filter(|value| value.to_lowercase().starts_with(&curr))
                 .map(|value| Completion {
                     value: value.clone(),
+                    display: None,
                     kind: CompletionKind::Value,
                     type_label: "*set".to_string(),
                     description: format!("value for {prev}"),
                 })
                 .collect()
         }
+        ValueCompletion::Pids => {
+            let curr = curr.to_lowercase();
+
+            process_completions()
+                .into_iter()
+                .filter(|(_, command, _)| command.to_lowercase().starts_with(&curr))
+                .map(|(pid, command, cmdline)| Completion {
+                    value: pid.clone(),
+                    display: Some(command),
+                    kind: CompletionKind::Pid,
+                    type_label: "pid".to_string(),
+                    description: format!("{pid}: {}", truncate_description(&cmdline)),
+                })
+                .collect()
+        }
     }
+}
+
+const PID_DESCRIPTION_MAX: usize = 48;
+
+fn truncate_description(text: &str) -> String {
+    if text.chars().count() <= PID_DESCRIPTION_MAX {
+        return text.to_string();
+    }
+
+    let mut truncated: String = text.chars().take(PID_DESCRIPTION_MAX).collect();
+    truncated.push_str("...");
+    truncated
+}
+
+#[cfg(target_os = "linux")]
+fn process_completions() -> Vec<(String, String, String)> {
+    use std::fs;
+
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+
+    let mut processes: Vec<(u32, String, String)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .filter(|pid| !pid.is_empty() && pid.chars().all(|ch| ch.is_ascii_digit()))
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+
+        let raw = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let mut parts = raw
+            .split(|byte| *byte == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf8_lossy(part).into_owned());
+
+        let command = parts.next().unwrap_or_default();
+        let cmdline = if command.is_empty() {
+            String::new()
+        } else {
+            std::iter::once(command.clone())
+                .chain(parts)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+
+        let (command, cmdline) = if command.is_empty() {
+            let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
+                .map(|comm| comm.trim().to_string())
+                .unwrap_or_default();
+            (comm.clone(), comm)
+        } else {
+            (command, cmdline)
+        };
+
+        processes.push((pid, command, cmdline));
+    }
+
+    processes.sort_by_key(|(pid, _, _)| *pid);
+    processes
+        .into_iter()
+        .map(|(pid, command, cmdline)| (pid.to_string(), command, cmdline))
+        .collect()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_completions() -> Vec<(String, String, String)> {
+    use std::process::Command;
+
+    let Ok(output) = Command::new("ps").args(["-eo", "pid=,command="]).output() else {
+        return Vec::new();
+    };
+
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_start();
+            let (pid, rest) = line.split_once(char::is_whitespace)?;
+            let rest = rest.trim();
+            let command = rest.split_whitespace().next().unwrap_or("").to_string();
+            Some((pid.to_string(), command, rest.to_string()))
+        })
+        .collect()
+}
+
+#[cfg(not(unix))]
+fn process_completions() -> Vec<(String, String, String)> {
+    Vec::new()
 }
 
 fn is_used(args: &[String], short: Option<char>, long: Option<&str>) -> bool {
@@ -337,6 +460,7 @@ fn push_option_completions(
         if should_emit_long(curr) && value.starts_with(curr) {
             long_opts.push(Completion {
                 value,
+                display: None,
                 kind,
                 type_label: type_label.clone(),
                 description: description.clone(),
@@ -349,6 +473,7 @@ fn push_option_completions(
         if should_emit_short(curr) && value.starts_with(curr) {
             short_opts.push(Completion {
                 value,
+                display: None,
                 kind,
                 type_label,
                 description,
@@ -377,6 +502,7 @@ fn push_switch_completions(
         if should_emit_long(curr) && value.starts_with(curr) {
             long_opts.push(Completion {
                 value,
+                display: None,
                 kind: CompletionKind::Optional,
                 type_label: type_label.clone(),
                 description: description.clone(),
@@ -389,6 +515,7 @@ fn push_switch_completions(
         if should_emit_short(curr) && value.starts_with(curr) {
             short_opts.push(Completion {
                 value,
+                display: None,
                 kind: CompletionKind::Optional,
                 type_label,
                 description,
@@ -398,35 +525,44 @@ fn push_switch_completions(
 }
 
 fn push_help_completions(
+    help: &HelpFlagSpec,
     curr: &str,
     long_opts: &mut Vec<Completion>,
     short_opts: &mut Vec<Completion>,
 ) {
-    let description = "Show this help message and exit".to_string();
+    let description = help.text.clone();
 
-    if should_emit_long(curr) && "--help".starts_with(curr) {
-        long_opts.push(Completion {
-            value: "--help".to_string(),
-            kind: CompletionKind::Optional,
-            type_label: "flag".to_string(),
-            description: description.clone(),
-        });
+    if let Some(long) = &help.long {
+        let value = format!("--{long}");
+        if should_emit_long(curr) && value.starts_with(curr) {
+            long_opts.push(Completion {
+                value,
+                display: None,
+                kind: CompletionKind::Optional,
+                type_label: "flag".to_string(),
+                description: description.clone(),
+            });
+        }
     }
 
-    if should_emit_short(curr) && "-h".starts_with(curr) {
-        short_opts.push(Completion {
-            value: "-h".to_string(),
-            kind: CompletionKind::Optional,
-            type_label: "flag".to_string(),
-            description,
-        });
+    if let Some(short) = help.short {
+        let value = format!("-{short}");
+        if should_emit_short(curr) && value.starts_with(curr) {
+            short_opts.push(Completion {
+                value,
+                display: None,
+                kind: CompletionKind::Optional,
+                type_label: "flag".to_string(),
+                description,
+            });
+        }
     }
 }
 
-fn help_completions(curr: &str) -> Vec<Completion> {
+fn help_completions(help: &HelpFlagSpec, curr: &str) -> Vec<Completion> {
     let mut long_opts = Vec::new();
     let mut short_opts = Vec::new();
-    push_help_completions(curr, &mut long_opts, &mut short_opts);
+    push_help_completions(help, curr, &mut long_opts, &mut short_opts);
     long_opts.extend(short_opts);
     long_opts
 }
@@ -497,11 +633,20 @@ mod tests {
         f(&command)
     }
 
+    fn builtin_help() -> HelpFlagSpec {
+        HelpFlagSpec {
+            short: Some('h'),
+            long: Some("help".to_string()),
+            ident: None,
+            text: "Show this help message and exit".to_string(),
+        }
+    }
+
     fn root_with_subcommands() -> HelpSpec {
         HelpSpec {
             program: "wayshot".to_string(),
             subcommand_required: true,
-            help_enabled: true,
+            help: Some(builtin_help()),
             subcommands: vec![
                 subcommand("screen", "Capture entire screen"),
                 subcommand("region", "Capture selected region"),
@@ -570,7 +715,7 @@ mod tests {
     fn completes_long_flags() {
         let spec = HelpSpec {
             program: "cmd".to_string(),
-            help_enabled: true,
+            help: Some(builtin_help()),
             options: vec![option("name", "str", ValueCompletion::None)],
             ..Default::default()
         };
@@ -629,6 +774,75 @@ mod tests {
             assert_eq!(completions[0].value, "jpeg");
             assert_eq!(completions[1].value, "png");
             assert_eq!(completions[0].kind, CompletionKind::Value);
+        });
+    }
+
+    #[test]
+    fn truncates_pid_descriptions() {
+        assert_eq!(truncate_description("short"), "short");
+
+        let long = "x".repeat(60);
+        assert_eq!(
+            truncate_description(&long),
+            format!("{}...", "x".repeat(48))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn completes_pids() {
+        let pid = std::process::id().to_string();
+        let processes = process_completions();
+        let (_, command, _) = processes
+            .iter()
+            .find(|(process_pid, _, _)| *process_pid == pid)
+            .expect("current process should be listed");
+
+        let completions = complete_values(
+            &option("pid", "pid", ValueCompletion::Pids),
+            "--pid",
+            command,
+        );
+
+        let completion = completions
+            .iter()
+            .find(|completion| completion.value == pid)
+            .expect("current process should be completed");
+
+        assert_eq!(completion.kind, CompletionKind::Pid);
+        assert!(
+            completion
+                .display
+                .as_deref()
+                .is_some_and(|display| !display.is_empty())
+        );
+        assert!(completion.description.starts_with(&format!("{pid}: ")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pid_display_is_command_without_args() {
+        let pid = std::process::id().to_string();
+        let processes = process_completions();
+        let (_, command, cmdline) = processes
+            .iter()
+            .find(|(process_pid, _, _)| *process_pid == pid)
+            .expect("current process should be listed");
+
+        assert!(!command.is_empty());
+        assert!(cmdline.starts_with(command));
+    }
+
+    #[test]
+    fn pid_options_use_process_completion() {
+        let spec = r#"{
+            meta { name: "demo" }
+            let p/pid :pid "1" => PID "Process id"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let help_spec = HelpSpec::from_command(command);
+            assert_eq!(help_spec.options[0].value_completion, ValueCompletion::Pids);
         });
     }
 

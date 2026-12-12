@@ -14,6 +14,10 @@ pub struct Command<'a> {
     pub types: HashMap<&'a str, TypeDef<'a>>,
     /// `unpin KEY` directives: (key, line).
     pub unpins: Vec<(&'a str, usize)>,
+    /// `help` directive for this scope; `None` means not declared.
+    pub help: Option<HelpBinding<'a>>,
+    /// Whether the `help` directive cascades to descendants (`pin help`).
+    pub help_pinned: bool,
     pub line: usize,
 }
 
@@ -25,8 +29,6 @@ pub struct Metablock<'a> {
     pub version: Option<&'a str>,
     /// Author or maintainer info (for help/footer output).
     pub author: Option<&'a str>,
-    /// Whether help generation is enabled for this block.
-    pub help_enabled: bool,
     /// Show default values in help message, and completions
     pub show_defaults: bool,
     /// Whether this command requires a subcommand to be valid.
@@ -83,7 +85,7 @@ pub struct ParamShape<'a> {
 pub enum ValueType {
     Str,
     Int,
-    Path,
+    Num,
     Pid,
     Flag,
 }
@@ -93,7 +95,7 @@ impl ValueType {
         match self {
             ValueType::Str => "str",
             ValueType::Int => "int",
-            ValueType::Path => "path",
+            ValueType::Num => "num",
             ValueType::Pid => "pid",
             ValueType::Flag => "flag",
         }
@@ -104,6 +106,38 @@ impl ValueType {
 pub struct TypeDef<'a> {
     pub kind: &'a str,
     pub args: Vec<&'a str>,
+}
+
+/// The `help` directive for a scope.
+#[derive(Debug, Clone, Copy)]
+pub struct HelpBinding<'a> {
+    pub short: Option<char>,
+    pub long: Option<&'a str>,
+    pub ident: Option<&'a str>,
+    pub text: &'a str,
+    pub disabled: bool,
+}
+
+impl<'a> HelpBinding<'a> {
+    pub fn builtin() -> Self {
+        Self {
+            short: Some('h'),
+            long: Some("help"),
+            ident: None,
+            text: "Show this help message and exit",
+            disabled: false,
+        }
+    }
+
+    pub fn disabled() -> Self {
+        Self {
+            short: None,
+            long: None,
+            ident: None,
+            text: "",
+            disabled: true,
+        }
+    }
 }
 
 impl<'a> Command<'a> {
@@ -117,6 +151,8 @@ impl<'a> Command<'a> {
             switch: HashMap::new(),
             types: HashMap::new(),
             unpins: Vec::new(),
+            help: None,
+            help_pinned: false,
             line: 1,
         }
     }
@@ -140,7 +176,10 @@ impl<'a> Command<'a> {
                     let name = parser.expect_string()?;
                     let sub = Command::new(Some(name)).parse(parser)?;
                     if self.commands.contains_key(name) {
-                        return parser.fail(format!("Duplicated command: {name}"));
+                        return parser.fail_with_help(
+                            format!("command `{name}` is declared more than once"),
+                            "rename one of the commands",
+                        );
                     }
                     self.commands.insert(name, sub);
                 }
@@ -150,7 +189,10 @@ impl<'a> Command<'a> {
                 }
                 "meta" => {
                     if self.meta.is_some() {
-                        return parser.fail("Duplicated meta block");
+                        return parser.fail_with_help(
+                            "duplicated meta block",
+                            "each command may have at most one `meta { ... }` block",
+                        );
                     }
                     let mut meta = Metablock::new();
                     if let Some(name) = meta.parse(parser)? {
@@ -164,7 +206,10 @@ impl<'a> Command<'a> {
                     let (name, ntype) = parse_type(parser)?;
 
                     if self.types.contains_key(name) {
-                        return parser.fail(format!("Duplicated type: {}", name));
+                        return parser.fail_with_help(
+                            format!("type `{name}` is defined more than once"),
+                            "rename one of the types",
+                        );
                     }
 
                     self.types.insert(name, ntype);
@@ -173,19 +218,24 @@ impl<'a> Command<'a> {
                     let is_req = word.starts_with("s");
                     self.insert_declaration(parser, is_req, false)?;
                 }
+                "help" => {
+                    self.parse_help(parser, false)?;
+                }
                 "pin" => {
                     let kind = parser.next_token(64)?;
-                    let is_req = match kind {
-                        "let" => false,
-                        "set" => true,
+                    match kind {
+                        "let" => self.insert_declaration(parser, false, true)?,
+                        "set" => self.insert_declaration(parser, true, true)?,
+                        "help" => self.parse_help(parser, true)?,
                         _ => {
-                            return parser.fail(format!(
-                                "Expected 'let' or 'set' after 'pin', found '{kind}'"
-                            ));
+                            return parser.fail_with_help(
+                                format!(
+                                    "expected `let`, `set`, or `help` after `pin`, found `{kind}`"
+                                ),
+                                "use `pin let ...`, `pin set ...`, or `pin help ...`",
+                            );
                         }
-                    };
-
-                    self.insert_declaration(parser, is_req, true)?;
+                    }
                 }
                 "unpin" => loop {
                     let key = parser.next_token(64)?;
@@ -204,11 +254,95 @@ impl<'a> Command<'a> {
                     self.unpins.push((key, line));
                 },
                 _ => {
-                    return parser.fail(format!("Unknown keyword: {}", word));
+                    return parser.fail_with_help(
+                        format!("unknown keyword `{word}`"),
+                        "expected one of: command, shape, meta, def, let, set, pin, unpin, help",
+                    );
                 }
             }
         }
         Ok(self)
+    }
+
+    fn parse_help(&mut self, parser: &'a Parser, pinned: bool) -> Result<(), Box<dyn Error>> {
+        if self.help.is_some() {
+            return parser.fail_with_help(
+                "duplicated help directive",
+                "each scope may have at most one `help` directive",
+            );
+        }
+
+        let token = parser.next_token_with(64, true)?;
+
+        if token.is_empty() || is_keyword(token) {
+            if !token.is_empty() {
+                parser.stage_set(token);
+            }
+            self.help = Some(HelpBinding::builtin());
+            self.help_pinned = pinned;
+            return Ok(());
+        }
+
+        if token == "-" {
+            self.help = Some(HelpBinding::disabled());
+            self.help_pinned = pinned;
+            return Ok(());
+        }
+
+        let delim = parser.take_delim().expect(PARSER_EXPECT);
+        let (short, long) = if delim == '/' {
+            let short = token.chars().next().unwrap();
+            let long = parser.next_token_with(64, true)?;
+            (Some(short), Some(long))
+        } else if token.len() > 1 {
+            (None, Some(token))
+        } else {
+            (Some(token.chars().next().unwrap()), None)
+        };
+
+        let mut ident = None;
+        let mut text = None;
+
+        loop {
+            let next = parser.peek_char()?;
+            if next == '}' {
+                break;
+            }
+            if next == '\'' || next == '"' {
+                if text.is_some() {
+                    return parser.fail_with_help(
+                        "duplicated help text",
+                        "the `help` directive takes at most one quoted string",
+                    );
+                }
+                text = Some(parser.expect_string()?);
+                continue;
+            }
+            let token = parser.next_token(64)?;
+            if token.is_empty() || is_keyword(token) {
+                if !token.is_empty() {
+                    parser.stage_set(token);
+                }
+                break;
+            }
+            if ident.is_some() {
+                return parser.fail_with_help(
+                    "duplicated help identifier",
+                    "the `help` directive takes at most one identifier",
+                );
+            }
+            ident = Some(token);
+        }
+
+        self.help = Some(HelpBinding {
+            short,
+            long,
+            ident,
+            text: text.unwrap_or("Show this help message and exit"),
+            disabled: false,
+        });
+        self.help_pinned = pinned;
+        Ok(())
     }
 
     fn insert_declaration(
@@ -220,27 +354,53 @@ impl<'a> Command<'a> {
         match parse_declaration(parser, is_req, pinned)? {
             Declaration::Param(param) => {
                 if pinned && param.required {
-                    return parser.fail(
-                        "`pin set` is not allowed: required options in every subcommand are usually a mistake",
-                    );
+                    return Err(Box::new(ScopeError {
+                        kind: "Invalid pin",
+                        source: parser.source_name().to_string(),
+                        line: param.line,
+                        message: "`pin set` is not allowed: required options in every subcommand are usually a mistake".to_string(),
+                        help: Some("use `pin let` for optional options".to_string()),
+                    }));
                 }
 
                 let label = param.label.unwrap();
-                if self.options.contains_key(label) {
-                    return parser.fail(format!("Duplicated parameter: {label}"));
+                if let Some(existing) = self.options.get(label) {
+                    return Err(Box::new(ScopeError {
+                        kind: "Duplicate output variable",
+                        source: parser.source_name().to_string(),
+                        line: param.line,
+                        message: format!(
+                            "output variable `{label}` is already used on line {}",
+                            existing.line
+                        ),
+                        help: Some("use a unique `=> NAME` for each option".to_string()),
+                    }));
                 }
                 self.options.insert(label, param);
             }
             Declaration::Switch(switch) => {
                 if pinned && switch.required {
-                    return parser.fail(
-                        "`pin set switch` is not allowed: required options in every subcommand are usually a mistake",
-                    );
+                    return Err(Box::new(ScopeError {
+                        kind: "Invalid pin",
+                        source: parser.source_name().to_string(),
+                        line: switch.line,
+                        message: "`pin set switch` is not allowed: required options in every subcommand are usually a mistake".to_string(),
+                        help: Some("use `pin let` for optional options".to_string()),
+                    }));
                 }
 
                 let label = switch.label.unwrap();
-                if self.switch.contains_key(label) {
-                    return parser.fail(format!("Duplicated parameter: {label}"));
+                if let Some(existing) = self.switch.get(label) {
+                    return Err(Box::new(ScopeError {
+                        kind: "Duplicate output variable",
+                        source: parser.source_name().to_string(),
+                        line: switch.line,
+                        message: format!(
+                            "output variable `{label}` is already used on line {}",
+                            existing.line
+                        ),
+                        help: Some("use a unique `=> NAME` for each option".to_string()),
+                    }));
                 }
                 self.switch.insert(label, switch);
             }
@@ -279,7 +439,7 @@ fn parse_declaration<'a>(
 fn is_keyword(word: &str) -> bool {
     matches!(
         word,
-        "command" | "shape" | "meta" | "def" | "let" | "set" | "pin" | "unpin"
+        "command" | "shape" | "meta" | "def" | "let" | "set" | "pin" | "unpin" | "help"
     )
 }
 
@@ -294,19 +454,25 @@ pub struct Scope<'a> {
 
 #[derive(Debug)]
 pub struct ScopeError {
+    /// Short category shown in the diagnostic header.
+    pub kind: &'static str,
+    pub source: String,
+    pub line: usize,
     pub message: String,
     pub help: Option<String>,
 }
 
 impl fmt::Display for ScopeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "error: {}", self.message)?;
+        write!(f, "error: {}:{}: {}", self.source, self.line, self.message)?;
         if let Some(help) = &self.help {
             write!(f, "\nhelp: {help}")?;
         }
         Ok(())
     }
 }
+
+impl Error for ScopeError {}
 
 impl<'a> Command<'a> {
     pub fn scope(
@@ -396,10 +562,16 @@ impl<'a> Command<'a> {
 
             if !found {
                 errors.push(ScopeError {
+                    kind: "Invalid unpin",
+                    source: source.to_string(),
+                    line: *line,
                     message: format!(
-                        "{source}:{line}: unpin {key} in `{path_str}`: {key} is not a pinned option in the parent scope"
+                        "`unpin {key}` in `{path_str}`: `{key}` is not a pinned option in the parent scope"
                     ),
-                    help: None,
+                    help: Some(
+                        "remove the `unpin` or pin the option in the parent command first"
+                            .to_string(),
+                    ),
                 });
             }
         }
@@ -417,15 +589,29 @@ impl<'a> Command<'a> {
 
         for own in self.options.values() {
             for pinned in &inherited_after_unpin {
-                let collides = own.label == pinned.label
-                    || (own.short.is_some() && own.short == pinned.short)
-                    || (own.long.is_some() && own.long == pinned.long);
+                let collision = if let Some(short) = own.short
+                    && Some(short) == pinned.short
+                {
+                    Some(format!("short `-{short}`"))
+                } else if let Some(long) = own.long
+                    && Some(long) == pinned.long
+                {
+                    Some(format!("long `--{long}`"))
+                } else if let Some(label) = own.label
+                    && Some(label) == pinned.label
+                {
+                    Some(format!("key `{label}`"))
+                } else {
+                    None
+                };
 
-                if collides {
+                if let Some(collision) = collision {
                     errors.push(ScopeError {
+                        kind: "Conflicting option",
+                        source: source.to_string(),
+                        line: own.line,
                         message: format!(
-                            "{source}:{}: option in `{path_str}` collides with pinned `--{}` (line {})",
-                            own.line,
+                            "{collision} in `{path_str}` collides with pinned `--{}` (line {})",
                             pinned.long.unwrap_or(""),
                             pinned.line
                         ),
@@ -454,37 +640,43 @@ impl<'a> Command<'a> {
 
                 if a.short.is_some() && a.short == b.short {
                     errors.push(ScopeError {
+                        kind: "Duplicate option",
+                        source: source.to_string(),
+                        line: a.line,
                         message: format!(
-                            "{source}:{}: `-{}` in `{path_str}` is duplicated (also line {})",
-                            a.line,
+                            "`-{}` in `{path_str}` is already used on line {}",
                             a.short.unwrap(),
                             b.line
                         ),
-                        help: None,
+                        help: Some("rename one of the options or remove the duplicate".to_string()),
                     });
                 }
 
                 if a.long.is_some() && a.long == b.long {
                     errors.push(ScopeError {
+                        kind: "Duplicate option",
+                        source: source.to_string(),
+                        line: a.line,
                         message: format!(
-                            "{source}:{}: `--{}` in `{path_str}` is duplicated (also line {})",
-                            a.line,
+                            "`--{}` in `{path_str}` is already used on line {}",
                             a.long.unwrap(),
                             b.line
                         ),
-                        help: None,
+                        help: Some("rename one of the options or remove the duplicate".to_string()),
                     });
                 }
 
                 if a.label.is_some() && a.label == b.label {
                     errors.push(ScopeError {
+                        kind: "Duplicate output variable",
+                        source: source.to_string(),
+                        line: a.line,
                         message: format!(
-                            "{source}:{}: key `{}` in `{path_str}` is duplicated (also line {})",
-                            a.line,
+                            "output variable `{}` in `{path_str}` is already used on line {}",
                             a.label.unwrap(),
                             b.line
                         ),
-                        help: None,
+                        help: Some("use a unique `=> NAME` for each option".to_string()),
                     });
                 }
             }
@@ -510,7 +702,6 @@ impl<'a> Metablock<'a> {
             desc: None,
             version: None,
             author: None,
-            help_enabled: true,
             show_defaults: false,
             subcommand_required: false,
             epilog: None,
@@ -543,9 +734,6 @@ impl<'a> Metablock<'a> {
                 "author" => {
                     self.author = Some(parser.expect_string()?);
                 }
-                "help_enabled" => {
-                    self.help_enabled = parser.expect_bool()?;
-                }
                 "show_defaults" => {
                     self.show_defaults = parser.expect_bool()?;
                 }
@@ -559,7 +747,10 @@ impl<'a> Metablock<'a> {
                     self.spare_args_var = Some(parser.expect_string()?);
                 }
                 _ => {
-                    return parser.fail(format!("Unknown meta key: {}", key));
+                    return parser.fail_with_help(
+                        format!("unknown meta key `{key}`"),
+                        "valid keys: name, summary, version, author, show_defaults, subcommand_required, epilog, spare_args_var",
+                    );
                 }
             }
         }
@@ -775,7 +966,10 @@ pub fn parse_type<'a>(parser: &'a Parser) -> Result<(&'a str, TypeDef<'a>), Box<
                     ']' => break,
                     ' ' => parser.expect(',')?,
                     _ => {
-                        return parser.fail(format!("Expected ',' or ']', found '{}'", char));
+                        return parser.fail_with_help(
+                            format!("expected `,` or `]`, found `{char}`"),
+                            "separate enum values with commas",
+                        );
                     }
                 }
             }
@@ -810,7 +1004,7 @@ fn map_value_type(raw: &str) -> Result<ValueType, String> {
     match raw {
         "str" => Ok(ValueType::Str),
         "int" => Ok(ValueType::Int),
-        "path" => Ok(ValueType::Path),
+        "num" => Ok(ValueType::Num),
         "pid" => Ok(ValueType::Pid),
         "flag" => Ok(ValueType::Flag),
         _ => Err(format!("Unknown type: {raw}")),
@@ -886,11 +1080,11 @@ mod tests {
 
     #[test]
     fn token_spanning_buffer_boundary() {
-        let spec = "{ meta { help_enabled: false } }";
+        let spec = "{ meta { show_defaults: true } }";
 
         with_parsed_capacity(spec, 4, |command| {
             let meta = command.meta.as_ref().unwrap();
-            assert!(!meta.help_enabled);
+            assert!(meta.show_defaults);
         });
     }
 

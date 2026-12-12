@@ -2,7 +2,6 @@
   meta {
     name: "forge"
     summary: 'Build and deploy project artifacts'
-    help_enabled: true
     show_defaults: true
     subcommand_required: true
     epilog: "{acc}Examples{r}:\n  {cmd}forge{r} build --profile release\n  {cmd}forge{r} deploy --provider github --token $TOKEN"

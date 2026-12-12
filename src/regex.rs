@@ -26,12 +26,14 @@ impl fmt::Display for RegexError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
             RegexError::UnexpectedEnd => "unexpected end of pattern",
-            RegexError::MissingParen => "missing )",
-            RegexError::UnmatchedParen => "unmatched )",
-            RegexError::MissingBracket => "missing ]",
-            RegexError::TrailingBackslash => "trailing backslash",
-            RegexError::NothingToRepeat => "nothing to repeat",
-            RegexError::BadRange => "bad character range",
+            RegexError::MissingParen => "missing `)`",
+            RegexError::UnmatchedParen => "unmatched `)`",
+            RegexError::MissingBracket => "missing `]`",
+            RegexError::TrailingBackslash => "trailing backslash at end of pattern",
+            RegexError::NothingToRepeat => {
+                "nothing to repeat (quantifier has no preceding expression)"
+            }
+            RegexError::BadRange => "bad character range (start is greater than end)",
             RegexError::UnsupportedClass => "unsupported class escape",
         };
 

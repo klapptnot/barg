@@ -5,26 +5,72 @@ use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt;
 
-use crate::command::{Command, Parameter, Scope, SwitchGroup, TypeDef, ValueType};
+use crate::command::{Command, Parameter, Scope, SwitchArg, SwitchGroup, TypeDef, ValueType};
 use crate::emitter::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchMember {
+    pub flag: String,
+    pub desc: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HydrateError {
-    MissingRequired(String),
-    MissingValue(String),
-    UnknownFlag(String),
+    MissingRequired {
+        option: String,
+        detail: Option<String>,
+    },
+    MissingSwitch {
+        name: String,
+        members: Vec<SwitchMember>,
+    },
+    ConflictingSwitch {
+        first: String,
+        second: String,
+    },
+    MissingValue {
+        option: String,
+    },
+    UnknownFlag {
+        flag: String,
+        suggestion: Option<String>,
+    },
     UnknownType(String),
-    Type(String),
+    Type {
+        option: String,
+        value: String,
+        detail: String,
+    },
 }
 
 impl fmt::Display for HydrateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            HydrateError::MissingRequired(name) => write!(f, "missing required argument: {name}"),
-            HydrateError::MissingValue(name) => write!(f, "missing value for: {name}"),
-            HydrateError::UnknownFlag(flag) => write!(f, "unknown flag: {flag}"),
+            HydrateError::MissingRequired { option, .. } => {
+                write!(f, "missing required option: {option}")
+            }
+            HydrateError::MissingSwitch { name, .. } => {
+                write!(f, "one of the '{name}' options is required")
+            }
+            HydrateError::ConflictingSwitch { first, second } => {
+                write!(f, "'{first}' cannot be used with '{second}'")
+            }
+            HydrateError::MissingValue { option } => {
+                write!(f, "missing value for {option}")
+            }
+            HydrateError::UnknownFlag { flag, suggestion } => {
+                write!(f, "unknown flag: {flag}")?;
+                if let Some(suggestion) = suggestion {
+                    write!(f, " (did you mean {suggestion}?)")?;
+                }
+                Ok(())
+            }
             HydrateError::UnknownType(name) => write!(f, "unknown type: {name}"),
-            HydrateError::Type(message) => write!(f, "{message}"),
+            HydrateError::Type {
+                option,
+                value,
+                detail,
+            } => write!(f, "invalid value '{value}' for '{option}': {detail}"),
         }
     }
 }
@@ -86,13 +132,64 @@ pub fn hydrate(
         }
     }
 
+    let valid_flags = valid_flags(&scope);
+
     for (index, arg) in argv.iter().enumerate() {
         if !used[index] && arg.starts_with('-') && arg != "--" {
-            return Err(HydrateError::UnknownFlag(arg.clone()));
+            return Err(HydrateError::UnknownFlag {
+                flag: arg.clone(),
+                suggestion: crate::report::closest(arg, &valid_flags).map(str::to_string),
+            });
         }
     }
 
     Ok(result)
+}
+
+fn valid_flags(scope: &Scope<'_>) -> Vec<String> {
+    let mut flags = Vec::new();
+
+    for param in &scope.options {
+        if let Some(short) = param.short {
+            flags.push(format!("-{short}"));
+        }
+        if let Some(long) = param.long {
+            flags.push(format!("--{long}"));
+        }
+    }
+
+    for group in &scope.switches {
+        for arg in &group.args {
+            if let Some(short) = arg.short {
+                flags.push(format!("-{short}"));
+            }
+            if let Some(long) = arg.long {
+                flags.push(format!("--{long}"));
+            }
+        }
+    }
+
+    flags
+}
+
+fn option_signature(param: &Parameter<'_>) -> String {
+    crate::help::option_signature(param.short, param.long, &type_name(param))
+}
+
+fn switch_arg_signature(arg: &SwitchArg<'_>) -> String {
+    crate::help::option_signature(arg.short, arg.long, "flag")
+}
+
+fn type_name(param: &Parameter<'_>) -> String {
+    param
+        .type_ref
+        .map(str::to_string)
+        .or_else(|| {
+            param
+                .r#type
+                .map(|value_type| value_type.as_str().to_string())
+        })
+        .unwrap_or_else(|| "value".to_string())
 }
 
 fn hydrate_options(
@@ -119,23 +216,28 @@ fn hydrate_options(
 
                     let value = value_index
                         .map(|value_index| argv[value_index].clone())
-                        .ok_or_else(|| HydrateError::MissingValue(label.to_string()))?;
+                        .ok_or_else(|| HydrateError::MissingValue {
+                            option: option_signature(param),
+                        })?;
 
-                    let value = validate_value(types, param, label, value)?;
+                    let value = validate_value(types, param, value)?;
                     result.insert(label.to_string(), Value::Scalar(value));
                 }
             }
             Some(FlagMatch::Inline(index, value)) => {
                 used[index] = true;
-                let value = validate_value(types, param, label, value)?;
+                let value = validate_value(types, param, value)?;
                 result.insert(label.to_string(), Value::Scalar(value));
             }
             None => {
                 if let Some(default) = param.def {
-                    let value = validate_value(types, param, label, default.to_string())?;
+                    let value = validate_value(types, param, default.to_string())?;
                     result.insert(label.to_string(), Value::Scalar(value));
                 } else if param.required {
-                    return Err(HydrateError::MissingRequired(label.to_string()));
+                    return Err(HydrateError::MissingRequired {
+                        option: option_signature(param),
+                        detail: None,
+                    });
                 } else if param.r#type == Some(ValueType::Flag) {
                     result.insert(label.to_string(), Value::Scalar("false".to_string()));
                 }
@@ -146,12 +248,22 @@ fn hydrate_options(
     for group in scope.switches.iter().copied() {
         let label = group.label.unwrap_or("?");
         let mut found = None;
+        let mut found_flag: Option<String> = None;
 
         for arg in &group.args {
             if let Some(FlagMatch::Bare(index)) = find_flag(argv, arg.short, arg.long) {
                 used[index] = true;
+
+                let signature = switch_arg_signature(arg);
+                if let Some(previous) = &found_flag {
+                    return Err(HydrateError::ConflictingSwitch {
+                        first: previous.clone(),
+                        second: signature,
+                    });
+                }
+
                 found = Some(arg.value.unwrap_or(""));
-                break;
+                found_flag = Some(signature);
             }
         }
 
@@ -163,7 +275,23 @@ fn hydrate_options(
                 if let Some(default) = group.def {
                     result.insert(label.to_string(), Value::Scalar(default.to_string()));
                 } else if group.required {
-                    return Err(HydrateError::MissingRequired(label.to_string()));
+                    let members = group
+                        .args
+                        .iter()
+                        .map(|arg| SwitchMember {
+                            flag: switch_arg_signature(arg),
+                            desc: arg.desc.unwrap_or("").to_string(),
+                        })
+                        .collect();
+
+                    return Err(HydrateError::MissingSwitch {
+                        name: group
+                            .name
+                            .map(str::to_string)
+                            .or_else(|| group.label.map(str::to_string))
+                            .unwrap_or_else(|| "switch".to_string()),
+                        members,
+                    });
                 }
             }
         }
@@ -175,22 +303,43 @@ fn hydrate_options(
 fn validate_value(
     types: &HashMap<&str, TypeDef<'_>>,
     param: &Parameter<'_>,
-    label: &str,
     value: String,
 ) -> Result<String, HydrateError> {
-    let Some(type_ref) = param.type_ref else {
-        return Ok(value);
-    };
+    if let Some(type_ref) = param.type_ref {
+        let type_def = types
+            .get(type_ref)
+            .ok_or_else(|| HydrateError::UnknownType(type_ref.to_string()))?;
 
-    let type_def = types
-        .get(type_ref)
-        .ok_or_else(|| HydrateError::UnknownType(type_ref.to_string()))?;
-
-    match crate::validate::validate(type_def, &value) {
-        Ok(Some(transformed)) => Ok(transformed),
-        Ok(None) => Ok(value),
-        Err(error) => Err(HydrateError::Type(format!("{label}: {error}"))),
+        return match crate::validate::validate(type_def, &value) {
+            Ok(Some(transformed)) => Ok(transformed),
+            Ok(None) => Ok(value),
+            Err(error) => Err(HydrateError::Type {
+                option: option_signature(param),
+                value: value.clone(),
+                detail: error.to_string(),
+            }),
+        };
     }
+
+    match param.r#type {
+        Some(ValueType::Int) | Some(ValueType::Pid) => {
+            value.parse::<i64>().map_err(|_| HydrateError::Type {
+                option: option_signature(param),
+                value: value.clone(),
+                detail: "expected an integer".to_string(),
+            })?;
+        }
+        Some(ValueType::Num) => {
+            value.parse::<f64>().map_err(|_| HydrateError::Type {
+                option: option_signature(param),
+                value: value.clone(),
+                detail: "expected a number".to_string(),
+            })?;
+        }
+        _ => {}
+    }
+
+    Ok(value)
 }
 
 enum FlagMatch {
@@ -349,7 +498,10 @@ mod tests {
         with_parsed(spec, |command| {
             assert_eq!(
                 hydrate(command, &[]),
-                Err(HydrateError::MissingRequired("API_TOKEN".to_string()))
+                Err(HydrateError::MissingRequired {
+                    option: "-t, --token <str>".to_string(),
+                    detail: None,
+                })
             );
         });
     }
@@ -410,7 +562,10 @@ mod tests {
             let argv = vec!["--nope".to_string()];
             assert_eq!(
                 hydrate(command, &argv),
-                Err(HydrateError::UnknownFlag("--nope".to_string()))
+                Err(HydrateError::UnknownFlag {
+                    flag: "--nope".to_string(),
+                    suggestion: None,
+                })
             );
         });
     }

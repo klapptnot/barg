@@ -2,9 +2,33 @@ use crate::types::StringPool;
 use memmap2::Mmap;
 use std::cell::{Cell, RefCell};
 use std::error::Error;
+use std::fmt;
 use std::io::{self, BufReader, Read};
 
 pub static PARSER_EXPECT: &str = "This parser:: variant should not return Option::None";
+
+/// A parse error with the source location and an optional hint.
+#[derive(Debug, Clone)]
+pub struct ParseError {
+    pub source: String,
+    pub line: usize,
+    pub message: String,
+    pub help: Option<String>,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "error: {}:{}: {}", self.source, self.line, self.message)?;
+
+        if let Some(help) = &self.help {
+            write!(f, "\nhelp: {help}")?;
+        }
+
+        Ok(())
+    }
+}
+
+impl Error for ParseError {}
 
 #[allow(dead_code)]
 enum Backing {
@@ -75,10 +99,6 @@ impl Source {
 
     fn position(&self) -> (usize, usize) {
         (self.line, self.column)
-    }
-
-    fn line_text(&self, line: usize) -> Option<&str> {
-        self.text.lines().nth(line.saturating_sub(1))
     }
 }
 
@@ -155,6 +175,14 @@ impl<'a> Parser<'a> {
         Ok(byte as char)
     }
 
+    /// Peek at the next non-whitespace character without consuming it.
+    pub fn peek_char(&self) -> Result<char, Box<dyn Error>> {
+        let mut reader = self.reader.borrow_mut();
+        let (buffer, _, _) = skip_whitespace(&mut reader)?;
+
+        Ok(buffer[0] as char)
+    }
+
     pub fn next_token(&self, max_size: usize) -> Result<&'a str, Box<dyn std::error::Error>> {
         self.next_token_with(max_size, false)
     }
@@ -212,7 +240,11 @@ impl<'a> Parser<'a> {
                 if len >= max_size {
                     let position = reader.position();
                     drop(reader);
-                    return Err(self.error_at(position, format!("Word exceeds {max_size} bytes")));
+                    return Err(self.error_at_help(
+                        position,
+                        format!("word exceeds {max_size} bytes"),
+                        Some("shorten the token or split it".to_string()),
+                    ));
                 }
 
                 len += 1;
@@ -242,9 +274,10 @@ impl<'a> Parser<'a> {
         if char == target {
             Ok(())
         } else {
-            Err(self.error_at(
+            Err(self.error_at_help(
                 self.last_position.get(),
-                format!("Expected '{}', found '{}'", target, char),
+                format!("expected '{}', found '{}'", target, char),
+                Some(expect_help(target).to_string()),
             ))
         }
     }
@@ -263,7 +296,11 @@ impl<'a> Parser<'a> {
         if skipped > 0 {
             Ok(())
         } else {
-            Err(self.error_at(position, format!("Expected whitespace, found '{found}'")))
+            Err(self.error_at_help(
+                position,
+                format!("expected whitespace, found '{found}'"),
+                Some("add a space between tokens".to_string()),
+            ))
         }
     }
 
@@ -274,9 +311,10 @@ impl<'a> Parser<'a> {
         match quote {
             '\'' => parse_lit(&mut self.reader.borrow_mut(), self.pool),
             '"' => parse_unesc(&mut self.reader.borrow_mut(), self.pool),
-            _ => Err(self.error_at(
+            _ => Err(self.error_at_help(
                 position,
-                format!("Expected quote for string value, found {quote}"),
+                format!("expected a quoted string, found '{quote}'"),
+                Some("wrap the value in single or double quotes".to_string()),
             )),
         }
     }
@@ -289,7 +327,11 @@ impl<'a> Parser<'a> {
         match w {
             "true" => Ok(true),
             "false" => Ok(false),
-            _ => Err(self.error_at(position, "Expected boolean")),
+            _ => Err(self.error_at_help(
+                position,
+                format!("expected a boolean, found '{w}'"),
+                Some("expected `true` or `false`".to_string()),
+            )),
         }
     }
 
@@ -299,18 +341,27 @@ impl<'a> Parser<'a> {
         (line, column): (usize, usize),
         message: impl Into<String>,
     ) -> Box<dyn Error> {
-        let reader = self.reader.borrow();
-        let line_text = reader.line_text(line).unwrap_or("");
-        let line_no = line.to_string();
-        let pad = " ".repeat(line_no.len());
-        let caret = format!("{}^", " ".repeat(column.saturating_sub(1)));
+        self.error_at_help((line, column), message, None)
+    }
 
-        format!(
-            "{}: line {line}, column {column}\n {line} │ {line_text}\n {pad} │ {caret}\n{}",
-            self.source_name,
-            message.into()
-        )
-        .into()
+    /// Like [`Parser::error_at`], with an actionable hint.
+    pub fn error_at_help(
+        &self,
+        (line, _column): (usize, usize),
+        message: impl Into<String>,
+        help: Option<String>,
+    ) -> Box<dyn Error> {
+        Box::new(ParseError {
+            source: self.source_name.clone(),
+            line,
+            message: message.into(),
+            help,
+        })
+    }
+
+    /// Name used in error messages (usually the schema path).
+    pub fn source_name(&self) -> &str {
+        &self.source_name
     }
 
     /// Format an error at the current position.
@@ -332,6 +383,30 @@ impl<'a> Parser<'a> {
     pub fn fail<T>(&self, message: impl Into<String>) -> Result<T, Box<dyn Error>> {
         Err(self.error(message))
     }
+
+    /// Return an error at the current position with a hint.
+    pub fn fail_with_help<T>(
+        &self,
+        message: impl Into<String>,
+        help: impl Into<String>,
+    ) -> Result<T, Box<dyn Error>> {
+        Err(self.error_at_help(self.reader.borrow().position(), message, Some(help.into())))
+    }
+}
+
+fn expect_help(target: char) -> &'static str {
+    match target {
+        '{' => "a schema block starts with `{`",
+        '}' => "close the block with `}`",
+        ':' => "expected `:` after the key",
+        '=' | '>' => "expected `=>` before the output variable name",
+        '[' => "expected `[` to start the list",
+        ']' => "expected `]` to close the list",
+        ',' => "expected `,` between list items",
+        '-' => "expected `->` in the type definition",
+        '.' => "expected `..` in the range definition",
+        _ => "check the schema syntax",
+    }
 }
 
 fn skip_whitespace(reader: &mut Source) -> io::Result<(&[u8], usize, (usize, usize))> {
@@ -343,7 +418,7 @@ fn skip_whitespace(reader: &mut Source) -> io::Result<(&[u8], usize, (usize, usi
         if buffer.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                "Unexpected EOF",
+                "unexpected end of file while parsing the schema",
             ));
         }
 
@@ -404,7 +479,7 @@ fn parse_lit<'a>(reader: &mut Source, pool: &'a StringPool) -> Result<&'a str, B
         let (consumed, found_quote) = {
             let buffer = reader.fill_buf()?;
             if buffer.is_empty() {
-                return Err("Unterminated string".into());
+                return Err("unterminated string: missing closing quote".into());
             }
 
             let mut count = 0;
@@ -446,7 +521,7 @@ fn parse_unesc<'a>(reader: &mut Source, pool: &'a StringPool) -> Result<&'a str,
     loop {
         let b = reader.fill_buf()?;
         if b.is_empty() {
-            return Err("Unterminated string".into());
+            return Err("unterminated string: missing closing quote".into());
         }
 
         let mut consumed = 0;

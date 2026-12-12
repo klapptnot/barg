@@ -185,7 +185,7 @@ pub fn render_help(
     entries.extend(spec.switches.iter().map(Entry::Switch));
 
     entries.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
-    let has_options = !entries.is_empty() || spec.help_enabled;
+    let has_options = !entries.is_empty() || spec.help.is_some();
 
     // Header.
     if path.is_empty() {
@@ -264,13 +264,14 @@ pub fn render_help(
             }
         }
 
-        // The help flag is only advertised when help is enabled for this command.
-        if spec.help_enabled {
+        // The help flag is only advertised when the scope binds one.
+        if let Some(help) = &spec.help {
+            let flag = option_signature(help.short, help.long.as_deref(), "flag");
             render_line(
                 &mut out,
-                "  -h, --help",
+                &format!("  {flag}"),
                 "flag",
-                "Show this help message and exit",
+                &help.text,
                 false,
                 &palette,
             );
@@ -289,26 +290,83 @@ pub fn render_help(
     Ok(out)
 }
 
-/// Render the `Missing subcommand` error in the same style as `barg.sh`.
-pub fn missing_subcommand_error(root: &HelpSpec, config: &HelpConfig) -> String {
-    let palette = Palette::from_env(config.color);
+/// Build the usage line for `spec`, prefixed with `command_path`.
+///
+/// This is shared by help and runtime errors so both use the same shape.
+pub fn usage_line(spec: &HelpSpec, program: &str, path: &[&str]) -> String {
+    let mut usage = format!("{{cmd}}{}{{r}}", escape_braces(program));
 
-    let mut lines = String::new();
-    for (index, subcommand) in root.subcommands.iter().enumerate() {
-        if index > 0 {
-            lines.push('\n');
-        }
-        let desc = subcommand.help.summary.as_deref().unwrap_or("");
-        lines.push_str(&format!(
-            "  - {}{:<16}{} {}",
-            palette.acc, subcommand.name, palette.reset, desc
-        ));
+    if !path.is_empty() {
+        usage.push(' ');
+        usage.push_str(&escape_braces(&path.join(" ")));
     }
 
-    format!(
-        "{}ERROR: {} -> Missing subcommand...{} A subcommand is required, one of:\n{}",
-        palette.err, config.program, palette.reset, lines
-    )
+    if !spec.subcommands.is_empty() {
+        if spec.subcommand_required {
+            usage.push_str(" COMMAND");
+        } else {
+            usage.push_str(" [COMMAND]");
+        }
+    }
+
+    for group in &spec.switches {
+        if group.required {
+            let forms: Vec<String> = group
+                .args
+                .iter()
+                .map(|arg| match (arg.short, arg.long.as_deref()) {
+                    (Some(short), _) => format!("-{short}"),
+                    (None, Some(long)) => format!("--{long}"),
+                    (None, None) => String::new(),
+                })
+                .collect();
+            usage.push_str(" <");
+            usage.push_str(&forms.join("|"));
+            usage.push('>');
+        }
+    }
+
+    let has_options = !spec.options.is_empty() || !spec.switches.is_empty() || spec.help.is_some();
+    if has_options {
+        usage.push_str(" [OPTIONS]");
+    }
+
+    usage.push_str(&render_shape(&spec.shape));
+
+    usage
+}
+
+/// Full command path, e.g. `demo build`.
+pub fn command_path(program: &str, path: &[&str]) -> String {
+    if path.is_empty() {
+        program.to_string()
+    } else {
+        format!("{program} {}", path.join(" "))
+    }
+}
+
+/// Format an option as `-s, --long <type>` (or the available subset).
+pub fn option_signature(short: Option<char>, long: Option<&str>, type_name: &str) -> String {
+    let mut signature = match (short, long) {
+        (Some(short), Some(long)) => format!("-{short}, --{long}"),
+        (Some(short), None) => format!("-{short}"),
+        (None, Some(long)) => format!("--{long}"),
+        (None, None) => String::new(),
+    };
+
+    if type_name != "flag" {
+        signature.push_str(&format!(" <{type_name}>"));
+    }
+
+    signature
+}
+
+/// Escape `{` so [`colorize`] treats it as a literal brace.
+///
+/// Use this for any dynamic text (source lines, values, descriptions) that is
+/// embedded in a colorized message.
+pub fn escape_braces(text: &str) -> String {
+    text.replace('{', "\\{")
 }
 
 /// Expand `{acc}`, `{cmd}`, `{req}`, `{err}`, `{str}`, `{any}`, and `{r}`
@@ -598,32 +656,6 @@ mod tests {
             assert!(help.contains("(def: \"./dist\")"));
             assert!(help.contains("-j, --jobs"));
             assert!(help.contains("(def: 4)"));
-        });
-    }
-
-    #[test]
-    fn renders_missing_subcommand_error() {
-        let spec = r#"{
-            meta {
-                name: "forge"
-                subcommand_required: true
-            }
-            command "build" {
-                meta { summary: 'Compile project targets' }
-            }
-            command "deploy" {
-                meta { summary: 'Upload build artifacts' }
-            }
-        }"#;
-
-        with_parsed(spec, |command| {
-            let help_spec = HelpSpec::from_command(command);
-            let error = missing_subcommand_error(&help_spec, &config("forge"));
-
-            assert!(error.starts_with("ERROR: forge -> Missing subcommand..."));
-            assert!(error.contains("A subcommand is required, one of:"));
-            assert!(error.contains("  - build"));
-            assert!(error.contains("  - deploy"));
         });
     }
 
