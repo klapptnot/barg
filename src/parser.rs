@@ -34,6 +34,7 @@ impl Error for ParseError {}
 enum Backing {
     Mmap(Mmap),
     Owned(String),
+    Borrowed,
 }
 
 /// Whole-input source with line/column tracking.
@@ -71,6 +72,24 @@ impl Source {
 
         Self {
             _backing: Backing::Owned(input),
+            text,
+            pos: 0,
+            line: 1,
+            column: 1,
+        }
+    }
+
+    /// Borrow a schema string without copying it.
+    ///
+    /// # Safety
+    ///
+    /// `text` must outlive the returned `Source`.
+    pub unsafe fn from_borrowed(text: &str) -> Self {
+        // SAFETY: the caller guarantees `text` outlives the `Source`.
+        let text: &'static str = unsafe { std::mem::transmute(text) };
+
+        Self {
+            _backing: Backing::Borrowed,
             text,
             pos: 0,
             line: 1,

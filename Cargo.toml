@@ -4,6 +4,10 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.87"
 
+[[example]]
+name = "bash"
+crate-type = ["cdylib"]
+
 [dependencies]
 memmap2 = "0.9"
 

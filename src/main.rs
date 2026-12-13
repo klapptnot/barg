@@ -1,7 +1,10 @@
 use barg::command::Command;
 use barg::completion::{complete, to_nu_json, to_tsv};
 use barg::emitter::{Format, Value as EmitterValue, emit};
-use barg::help::{HelpConfig, colorize, command_path, escape_braces, render_help, usage_line};
+use barg::help::{
+    HelpConfig, colorize, command_path, escape_braces, render_help, resolve_path, spec_at,
+    usage_line,
+};
 use barg::help_spec::{HelpSpec, ShapeSpec, SubcommandSpec};
 use barg::hydrate::{HydrateError, hydrate};
 use barg::parser::{Parser, Source};
@@ -243,37 +246,38 @@ fn load_source(spec_path: &str) -> Result<Source, Box<dyn std::error::Error>> {
     if spec_path == "-" {
         let mut input = String::new();
         io::stdin().read_to_string(&mut input)?;
-        Ok(Source::from_string(input))
-    } else {
-        let file = File::open(spec_path).map_err(|error| {
-            Box::new(
-                report::Diagnostic::error(
-                    "barg",
-                    "Cannot open schema",
-                    format!("{}: {error}", escape_braces(spec_path)),
-                )
-                .with_help("check that the path exists and is readable"),
-            ) as Box<dyn std::error::Error>
-        })?;
-        let mmap = unsafe { Mmap::map(&file) }.map_err(|error| {
-            Box::new(report::Diagnostic::error(
-                "barg",
-                "Cannot read schema",
-                format!("{}: {error}", escape_braces(spec_path)),
-            )) as Box<dyn std::error::Error>
-        })?;
-
-        Source::from_mmap(mmap).map_err(|error| {
-            Box::new(
-                report::Diagnostic::error(
-                    "barg",
-                    "Invalid schema",
-                    format!("{}: {error}", escape_braces(spec_path)),
-                )
-                .with_help("the schema must be valid UTF-8"),
-            ) as Box<dyn std::error::Error>
-        })
+        return Ok(Source::from_string(input));
     }
+
+    let file = File::open(spec_path).map_err(|error| {
+        Box::new(
+            report::Diagnostic::error(
+                "barg",
+                "Cannot open schema",
+                format!("{}: {error}", escape_braces(spec_path)),
+            )
+            .with_help("check that the path exists and is readable"),
+        ) as Box<dyn std::error::Error>
+    })?;
+
+    let mmap = unsafe { Mmap::map(&file) }.map_err(|error| {
+        Box::new(report::Diagnostic::error(
+            "barg",
+            "Cannot read schema",
+            format!("{}: {error}", escape_braces(spec_path)),
+        )) as Box<dyn std::error::Error>
+    })?;
+
+    Source::from_mmap(mmap).map_err(|error| {
+        Box::new(
+            report::Diagnostic::error(
+                "barg",
+                "Invalid schema",
+                format!("{}: {error}", escape_braces(spec_path)),
+            )
+            .with_help("the schema must be valid UTF-8"),
+        ) as Box<dyn std::error::Error>
+    })
 }
 
 fn source_name(spec_path: &str) -> &str {
@@ -416,43 +420,4 @@ fn parse_mode(arg: &str) -> Result<(Mode, usize), Box<dyn std::error::Error>> {
     } else {
         Ok((Mode::Run(Format::Json), 1))
     }
-}
-
-/// Resolve the `HelpSpec` for a subcommand chain.
-fn spec_at<'a>(root: &'a HelpSpec, path: &[&str]) -> &'a HelpSpec {
-    let mut spec = root;
-
-    for segment in path {
-        if let Some(subcommand) = spec.subcommands.iter().find(|sub| sub.name == *segment) {
-            spec = &subcommand.help;
-        }
-    }
-
-    spec
-}
-
-/// Walk the leading subcommand chain from `args`. Commands stack at the left
-/// of options, so the chain stops at the first flag or non-subcommand token.
-fn resolve_path<'a>(root: &'a HelpSpec, args: &'a [String]) -> Vec<&'a str> {
-    let mut path = Vec::new();
-    let mut current = root;
-
-    for arg in args {
-        if arg.starts_with('-') {
-            break;
-        }
-
-        if let Some(subcommand) = current
-            .subcommands
-            .iter()
-            .find(|subcommand| subcommand.name == *arg)
-        {
-            path.push(subcommand.name.as_str());
-            current = &subcommand.help;
-        } else {
-            break;
-        }
-    }
-
-    path
 }

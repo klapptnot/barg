@@ -345,6 +345,41 @@ pub fn command_path(program: &str, path: &[&str]) -> String {
     }
 }
 
+/// Resolve the `HelpSpec` for a subcommand chain.
+pub fn spec_at<'a>(root: &'a HelpSpec, path: &[&str]) -> &'a HelpSpec {
+    let mut spec = root;
+
+    for segment in path {
+        if let Some(subcommand) = spec.subcommands.iter().find(|sub| sub.name == *segment) {
+            spec = &subcommand.help;
+        }
+    }
+
+    spec
+}
+
+/// Walk the leading subcommand chain from `args`. Commands stack at the left
+/// of options, so the chain stops at the first flag or non-subcommand token.
+pub fn resolve_path<'a>(root: &'a HelpSpec, args: &'a [String]) -> Vec<&'a str> {
+    let mut path = Vec::new();
+    let mut current = root;
+
+    for arg in args {
+        if arg.starts_with('-') {
+            break;
+        }
+
+        if let Some(subcommand) = current.subcommands.iter().find(|sub| sub.name == *arg) {
+            path.push(subcommand.name.as_str());
+            current = &subcommand.help;
+        } else {
+            break;
+        }
+    }
+
+    path
+}
+
 /// Format an option as `-s, --long <type>` (or the available subset).
 pub fn option_signature(short: Option<char>, long: Option<&str>, type_name: &str) -> String {
     let mut signature = match (short, long) {
