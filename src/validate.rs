@@ -88,6 +88,7 @@ mod tests {
             name: "test",
             kind,
             args: args.to_vec(),
+            descs: Vec::new(),
         }
     }
 

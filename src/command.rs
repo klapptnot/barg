@@ -57,6 +57,8 @@ pub struct Parameter<'a> {
 pub struct SwitchGroup<'a> {
     pub name: Option<&'a str>,
     pub label: Option<&'a str>,
+    /// Second output variable: the value supplied to a value-taking switch arg.
+    pub value_label: Option<&'a str>,
     pub required: bool,
     pub def: Option<&'a str>,
     pub args: Vec<SwitchArg<'a>>,
@@ -68,7 +70,12 @@ pub struct SwitchGroup<'a> {
 pub struct SwitchArg<'a> {
     pub short: Option<char>,
     pub long: Option<&'a str>,
+    /// Literal value for a flag-style switch arg (`flag: "value" "desc"`).
     pub value: Option<&'a str>,
+    /// Value type for a value-taking switch arg (`flag :type "desc"`).
+    pub r#type: Option<ValueType>,
+    /// Default value for a value-taking arg in an optional switch.
+    pub def: Option<&'a str>,
     pub desc: Option<&'a str>,
 }
 
@@ -118,6 +125,8 @@ pub struct TypeDef<'a> {
     pub name: &'a str,
     pub kind: TypeKind,
     pub args: Vec<&'a str>,
+    /// Optional per-value descriptions (same length as `args` for enums).
+    pub descs: Vec<Option<&'a str>>,
 }
 
 /// The `help` directive for a scope.
@@ -459,7 +468,7 @@ fn parse_declaration<'a>(
         parser.stage_clear();
         parser.expect_whitespace()?;
 
-        let mut switch = SwitchGroup::new(is_req).parse(parser)?;
+        let mut switch = SwitchGroup::new(is_req).parse(parser, known_types)?;
         switch.pinned = pinned;
         Ok(Declaration::Switch(switch))
     } else {
@@ -644,6 +653,19 @@ impl<'a> Command<'a> {
                 .iter()
                 .any(|pinned| std::ptr::eq(*pinned, group));
 
+            if group.value_label.is_none() && group.args.iter().any(|arg| arg.r#type.is_some()) {
+                errors.push(ScopeError {
+                    kind: "Invalid switch",
+                    source: source.to_string(),
+                    line: group.line,
+                    message: format!(
+                        "switch group `{}` has value-taking arguments but only one output variable",
+                        group.name.unwrap_or("switch")
+                    ),
+                    help: Some("give the switch two output variables: `=> FLAG VALUE`".to_string()),
+                });
+            }
+
             for arg in &group.args {
                 flags.push(FlagEntry {
                     short: arg.short,
@@ -755,6 +777,15 @@ impl<'a> Command<'a> {
             if let Some(label) = group.label {
                 keys.push(KeyEntry {
                     label,
+                    line: group.line,
+                    inherited: inherited_pinned_switches
+                        .iter()
+                        .any(|pinned| std::ptr::eq(*pinned, group)),
+                });
+            }
+            if let Some(value_label) = group.value_label {
+                keys.push(KeyEntry {
+                    label: value_label,
                     line: group.line,
                     inherited: inherited_pinned_switches
                         .iter()
@@ -1003,22 +1034,34 @@ impl<'a> SwitchGroup<'a> {
             required,
             args: Vec::new(),
             label: None,
+            value_label: None,
             def: None,
             pinned: false,
             line: 0,
         }
     }
 
-    fn parse(mut self, parser: &'a Parser<'_>) -> Result<Self, Box<dyn Error>> {
+    fn parse(
+        mut self,
+        parser: &'a Parser<'_>,
+        known_types: &HashMap<&'a str, TypeId>,
+    ) -> Result<Self, Box<dyn Error>> {
         self.line = parser.line();
 
         self.name = Some(parser.expect_string()?);
         if !self.required {
-            self.def = Some(parser.expect_string()?);
+            let next = parser.peek_char()?;
+            if next == '\'' || next == '"' {
+                self.def = Some(parser.expect_string()?);
+            }
         }
         parser.expect('=')?;
         parser.expect('>')?;
         self.label = Some(parser.next_token(64)?);
+
+        if parser.peek_char()? != '{' {
+            self.value_label = Some(parser.next_token(64)?);
+        }
 
         parser.expect('{')?;
 
@@ -1034,6 +1077,8 @@ impl<'a> SwitchGroup<'a> {
                 short: None,
                 long: None,
                 value: None,
+                r#type: None,
+                def: None,
                 desc: None,
             };
 
@@ -1053,8 +1098,40 @@ impl<'a> SwitchGroup<'a> {
 
             parser.expect(':')?;
 
-            arg.value = Some(parser.expect_string()?);
-            arg.desc = Some(parser.expect_string()?);
+            let next = parser.peek_char()?;
+            if next == '\'' || next == '"' {
+                // `flag: "value" "desc"` (no value argument).
+                arg.value = Some(parser.expect_string()?);
+                arg.desc = Some(parser.expect_string()?);
+            } else {
+                // `flag :type ["default"] "desc"`.
+                let type_word = parser.next_token(16)?;
+                arg.r#type = Some(match map_value_type(type_word) {
+                    Ok(value_type) => value_type,
+                    Err(_) => {
+                        let Some(id) = known_types.get(type_word) else {
+                            return parser.fail_with_help(
+                                format!("unknown type `{type_word}`"),
+                                "define it with `def {type_word}: ...` before use",
+                            );
+                        };
+                        ValueType::Custom(*id)
+                    }
+                });
+
+                if self.required {
+                    arg.desc = Some(parser.expect_string()?);
+                } else {
+                    let first = parser.expect_string()?;
+                    let next = parser.peek_char()?;
+                    if next == '\'' || next == '"' {
+                        arg.def = Some(first);
+                        arg.desc = Some(parser.expect_string()?);
+                    } else {
+                        arg.desc = Some(first);
+                    }
+                }
+            }
 
             self.args.push(arg);
         }
@@ -1087,6 +1164,7 @@ pub fn parse_type<'a>(parser: &'a Parser) -> Result<(&'a str, TypeDef<'a>), Box<
                 name,
                 kind: TypeKind::Range,
                 args: vec![min, max],
+                descs: Vec::new(),
             }
         }
 
@@ -1095,11 +1173,22 @@ pub fn parse_type<'a>(parser: &'a Parser) -> Result<(&'a str, TypeDef<'a>), Box<
             parser.expect('[')?;
 
             let mut values = Vec::new();
+            let mut descs = Vec::new();
 
             loop {
                 parser.expect_whitespace()?;
 
                 values.push(parser.expect_string()?);
+
+                // An optional second string is the value description:
+                // `enum ["jpeg" "JPEG image", "png" "PNG image"]`.
+                let next = parser.peek_char()?;
+                if next == '\'' || next == '"' {
+                    descs.push(Some(parser.expect_string()?));
+                } else {
+                    descs.push(None);
+                }
+
                 let char = parser.get_char()?;
 
                 match char {
@@ -1119,6 +1208,7 @@ pub fn parse_type<'a>(parser: &'a Parser) -> Result<(&'a str, TypeDef<'a>), Box<
                 name,
                 kind: TypeKind::Enum,
                 args: values,
+                descs,
             }
         }
 
@@ -1136,6 +1226,7 @@ pub fn parse_type<'a>(parser: &'a Parser) -> Result<(&'a str, TypeDef<'a>), Box<
                 name,
                 kind: TypeKind::Regex,
                 args: vec![regex, transform],
+                descs: Vec::new(),
             }
         }
     };
@@ -1280,6 +1371,25 @@ mod tests {
                     .message
                     .contains("collides with pinned `--root-opt`")
             );
+        });
+    }
+
+    #[test]
+    fn rejects_value_taking_switch_with_one_output() {
+        let spec = r#"{
+            meta { name: "demo" }
+            def duration: enum ["1d"]
+            set switch "mode" => MODE_VALUE {
+                a/add :duration "Add"
+                r/remove :duration "Remove"
+            }
+        }"#;
+
+        with_parsed(spec, |command| {
+            let errors = command.validate("test").unwrap_err();
+
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].message.contains("value-taking arguments"));
         });
     }
 

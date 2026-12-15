@@ -41,9 +41,9 @@ pub struct ShapeSpec {
     pub fixed: Vec<String>,
     pub variadic: Option<String>,
     /// Enum values for each fixed positional type (empty when not an enum).
-    pub fixed_values: Vec<Vec<String>>,
+    pub fixed_values: Vec<Vec<ValueItem>>,
     /// Enum values for the variadic positional type (empty when not an enum).
-    pub variadic_values: Vec<String>,
+    pub variadic_values: Vec<ValueItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,11 +66,17 @@ pub struct OptionSpec {
     pub value_completion: ValueCompletion,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValueItem {
+    pub value: String,
+    pub description: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ValueCompletion {
     #[default]
     None,
-    Values(Vec<String>),
+    Values(Vec<ValueItem>),
     /// Complete running process IDs, with the command line as the description.
     Pids,
 }
@@ -79,6 +85,7 @@ pub enum ValueCompletion {
 pub struct SwitchSpec {
     pub name: Option<String>,
     pub label: Option<String>,
+    pub value_label: Option<String>,
     pub required: bool,
     pub args: Vec<SwitchArgSpec>,
 }
@@ -87,6 +94,9 @@ pub struct SwitchSpec {
 pub struct SwitchArgSpec {
     pub short: Option<char>,
     pub long: Option<String>,
+    /// `Some` when this switch arg takes a value.
+    pub type_name: Option<String>,
+    pub value_completion: ValueCompletion,
     pub desc: Option<String>,
 }
 
@@ -153,37 +163,17 @@ impl HelpSpec {
         let mut options: Vec<OptionSpec> = scope
             .options
             .iter()
-            .map(|param| OptionSpec {
-                short: param.short,
-                long: param.long.map(str::to_string),
-                type_name: match param.r#type {
-                    Some(ValueType::Custom(id)) => types
-                        .get(&id)
-                        .map(|type_def| type_def.name.to_string())
-                        .unwrap_or_else(|| "custom".to_string()),
-                    Some(value_type) => value_type.as_str().to_string(),
-                    None => "str".to_string(),
-                },
-                required: param.required,
-                default: param.def.map(str::to_string),
-                desc: param.desc.map(str::to_string),
-                value_completion: match param.r#type {
-                    Some(ValueType::Pid) => ValueCompletion::Pids,
-                    Some(ValueType::Custom(id)) => types
-                        .get(&id)
-                        .filter(|type_def| type_def.kind == TypeKind::Enum)
-                        .map(|type_def| {
-                            ValueCompletion::Values(
-                                type_def
-                                    .args
-                                    .iter()
-                                    .map(|value| value.to_string())
-                                    .collect(),
-                            )
-                        })
-                        .unwrap_or(ValueCompletion::None),
-                    _ => ValueCompletion::None,
-                },
+            .map(|param| {
+                let (type_name, value_completion) = type_name_and_completion(&types, param.r#type);
+                OptionSpec {
+                    short: param.short,
+                    long: param.long.map(str::to_string),
+                    type_name,
+                    required: param.required,
+                    default: param.def.map(str::to_string),
+                    desc: param.desc.map(str::to_string),
+                    value_completion,
+                }
             })
             .collect();
         options.sort_by_cached_key(option_sort_key);
@@ -194,14 +184,27 @@ impl HelpSpec {
             .map(|group| SwitchSpec {
                 name: group.name.map(str::to_string),
                 label: group.label.map(str::to_string),
+                value_label: group.value_label.map(str::to_string),
                 required: group.required,
                 args: group
                     .args
                     .iter()
-                    .map(|arg| SwitchArgSpec {
-                        short: arg.short,
-                        long: arg.long.map(str::to_string),
-                        desc: arg.desc.map(str::to_string),
+                    .map(|arg| {
+                        let (type_name, value_completion) = match arg.r#type {
+                            Some(value_type) => {
+                                let (name, completion) =
+                                    type_name_and_completion(&types, Some(value_type));
+                                (Some(name), completion)
+                            }
+                            None => (None, ValueCompletion::None),
+                        };
+                        SwitchArgSpec {
+                            short: arg.short,
+                            long: arg.long.map(str::to_string),
+                            type_name,
+                            value_completion,
+                            desc: arg.desc.map(str::to_string),
+                        }
                     })
                     .collect(),
             })
@@ -222,7 +225,7 @@ impl HelpSpec {
                     .as_ref()
                     .map(|fixed| fixed.iter().map(|name| name.to_string()).collect())
                     .unwrap_or_default();
-                let fixed_values: Vec<Vec<String>> = command
+                let fixed_values: Vec<Vec<ValueItem>> = command
                     .shape
                     .fixed
                     .as_ref()
@@ -298,14 +301,16 @@ impl HelpSpec {
                 encoder.u32(shape.fixed_values.len() as u32);
                 for values in &shape.fixed_values {
                     encoder.u32(values.len() as u32);
-                    for value in values {
-                        encoder.string(value);
+                    for item in values {
+                        encoder.string(&item.value);
+                        encoder.opt_string(item.description.as_deref());
                     }
                 }
 
                 encoder.u32(shape.variadic_values.len() as u32);
-                for value in &shape.variadic_values {
-                    encoder.string(value);
+                for item in &shape.variadic_values {
+                    encoder.string(&item.value);
+                    encoder.opt_string(item.description.as_deref());
                 }
             }
             None => encoder.u8(0),
@@ -334,11 +339,14 @@ impl HelpSpec {
         for switch in &self.switches {
             encoder.opt_string(switch.name.as_deref());
             encoder.opt_string(switch.label.as_deref());
+            encoder.opt_string(switch.value_label.as_deref());
             encoder.bool(switch.required);
             encoder.u32(switch.args.len() as u32);
             for arg in &switch.args {
                 encoder.opt_char(arg.short);
                 encoder.opt_string(arg.long.as_deref());
+                encoder.opt_string(arg.type_name.as_deref());
+                encoder.value_completion(&arg.value_completion);
                 encoder.opt_string(arg.desc.as_deref());
             }
         }
@@ -377,7 +385,10 @@ impl HelpSpec {
                     let value_count = decoder.u32()? as usize;
                     let mut values = Vec::with_capacity(value_count);
                     for _ in 0..value_count {
-                        values.push(decoder.string()?);
+                        values.push(ValueItem {
+                            value: decoder.string()?,
+                            description: decoder.opt_string()?,
+                        });
                     }
                     fixed_values.push(values);
                 }
@@ -385,7 +396,10 @@ impl HelpSpec {
                 let variadic_values_count = decoder.u32()? as usize;
                 let mut variadic_values = Vec::with_capacity(variadic_values_count);
                 for _ in 0..variadic_values_count {
-                    variadic_values.push(decoder.string()?);
+                    variadic_values.push(ValueItem {
+                        value: decoder.string()?,
+                        description: decoder.opt_string()?,
+                    });
                 }
 
                 Some(ShapeSpec {
@@ -427,6 +441,7 @@ impl HelpSpec {
         for _ in 0..switch_count {
             let name = decoder.opt_string()?;
             let label = decoder.opt_string()?;
+            let value_label = decoder.opt_string()?;
             let required = decoder.bool()?;
             let arg_count = decoder.u32()? as usize;
             let mut args = Vec::with_capacity(arg_count);
@@ -434,12 +449,15 @@ impl HelpSpec {
                 args.push(SwitchArgSpec {
                     short: decoder.opt_char()?,
                     long: decoder.opt_string()?,
+                    type_name: decoder.opt_string()?,
+                    value_completion: decoder.value_completion()?,
                     desc: decoder.opt_string()?,
                 });
             }
             switches.push(SwitchSpec {
                 name,
                 label,
+                value_label,
                 required,
                 args,
             });
@@ -460,7 +478,47 @@ impl HelpSpec {
     }
 }
 
-fn enum_values(types: &HashMap<TypeId, TypeDef<'_>>, name: &str) -> Vec<String> {
+fn type_name_and_completion(
+    types: &HashMap<TypeId, TypeDef<'_>>,
+    value_type: Option<ValueType>,
+) -> (String, ValueCompletion) {
+    let type_name = match value_type {
+        Some(ValueType::Custom(id)) => types
+            .get(&id)
+            .map(|type_def| type_def.name.to_string())
+            .unwrap_or_else(|| "custom".to_string()),
+        Some(value_type) => value_type.as_str().to_string(),
+        None => "str".to_string(),
+    };
+    let value_completion = match value_type {
+        Some(ValueType::Pid) => ValueCompletion::Pids,
+        Some(ValueType::Custom(id)) => types
+            .get(&id)
+            .filter(|type_def| type_def.kind == TypeKind::Enum)
+            .map(|type_def| {
+                ValueCompletion::Values(
+                    type_def
+                        .args
+                        .iter()
+                        .enumerate()
+                        .map(|(index, value)| ValueItem {
+                            value: value.to_string(),
+                            description: type_def
+                                .descs
+                                .get(index)
+                                .and_then(|desc| *desc)
+                                .map(str::to_string),
+                        })
+                        .collect(),
+                )
+            })
+            .unwrap_or(ValueCompletion::None),
+        _ => ValueCompletion::None,
+    };
+    (type_name, value_completion)
+}
+
+fn enum_values(types: &HashMap<TypeId, TypeDef<'_>>, name: &str) -> Vec<ValueItem> {
     types
         .values()
         .find(|type_def| type_def.name == name && type_def.kind == TypeKind::Enum)
@@ -468,7 +526,15 @@ fn enum_values(types: &HashMap<TypeId, TypeDef<'_>>, name: &str) -> Vec<String> 
             type_def
                 .args
                 .iter()
-                .map(|value| value.to_string())
+                .enumerate()
+                .map(|(index, value)| ValueItem {
+                    value: value.to_string(),
+                    description: type_def
+                        .descs
+                        .get(index)
+                        .and_then(|desc| *desc)
+                        .map(str::to_string),
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -583,8 +649,9 @@ impl Encoder {
             ValueCompletion::Values(values) => {
                 self.u8(1);
                 self.u32(values.len() as u32);
-                for value in values {
-                    self.string(value);
+                for item in values {
+                    self.string(&item.value);
+                    self.opt_string(item.description.as_deref());
                 }
             }
             ValueCompletion::Pids => self.u8(2),
@@ -672,7 +739,10 @@ impl<'a> Decoder<'a> {
                 let count = self.u32()? as usize;
                 let mut values = Vec::with_capacity(count);
                 for _ in 0..count {
-                    values.push(self.string()?);
+                    values.push(ValueItem {
+                        value: self.string()?,
+                        description: self.opt_string()?,
+                    });
                 }
                 Ok(ValueCompletion::Values(values))
             }

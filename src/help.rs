@@ -189,6 +189,38 @@ pub fn render_help(
     entries.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
     let has_options = !entries.is_empty() || spec.help.is_some();
 
+    // The flag column grows to fit the longest flag, capped at 26 chars.
+    // Flags longer than that wrap their description onto the next line.
+    let mut max_optstr = 0;
+    for entry in &entries {
+        match entry {
+            Entry::Option(option) => {
+                max_optstr = max_optstr.max(
+                    option_string(option.short, option.long.as_deref())
+                        .chars()
+                        .count(),
+                );
+            }
+            Entry::Switch(switch) => {
+                for arg in &switch.args {
+                    max_optstr = max_optstr.max(
+                        option_string(arg.short, arg.long.as_deref())
+                            .chars()
+                            .count(),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(help) = &spec.help {
+        max_optstr = max_optstr.max(
+            option_string(help.short, help.long.as_deref())
+                .chars()
+                .count(),
+        );
+    }
+    let width = max_optstr.clamp(24, 26);
+
     // Header.
     if path.is_empty() {
         if let Some(summary) = &spec.summary {
@@ -257,10 +289,12 @@ pub fn render_help(
 
         for entry in entries {
             match entry {
-                Entry::Option(option) => render_option(&mut out, option, &palette, show_defaults),
+                Entry::Option(option) => {
+                    render_option(&mut out, option, &palette, show_defaults, width)
+                }
                 Entry::Switch(switch) => {
                     for arg in &switch.args {
-                        render_switch_arg(&mut out, switch, arg, &palette);
+                        render_switch_arg(&mut out, switch, arg, &palette, width);
                     }
                 }
             }
@@ -278,7 +312,7 @@ pub fn render_help(
                 value_completion: ValueCompletion::None,
             };
 
-            render_option(&mut out, &option, &palette, false);
+            render_option(&mut out, &option, &palette, false, width);
         }
     }
 
@@ -544,7 +578,13 @@ fn render_shape(shape: &Option<ShapeSpec>) -> String {
     out
 }
 
-fn render_option(out: &mut String, option: &OptionSpec, palette: &Palette, show_defaults: bool) {
+fn render_option(
+    out: &mut String,
+    option: &OptionSpec,
+    palette: &Palette,
+    show_defaults: bool,
+    width: usize,
+) {
     let optstr = option_string(option.short, option.long.as_deref());
     let type_name = option.type_name.as_str();
 
@@ -580,7 +620,7 @@ fn render_option(out: &mut String, option: &OptionSpec, palette: &Palette, show_
         ));
     }
 
-    render_line(out, &optstr, &stype, &desc, option.required, palette);
+    render_line(out, &optstr, &stype, &desc, option.required, palette, width);
 }
 
 fn render_switch_arg(
@@ -588,6 +628,7 @@ fn render_switch_arg(
     switch: &SwitchSpec,
     arg: &SwitchArgSpec,
     palette: &Palette,
+    width: usize,
 ) {
     let optstr = option_string(arg.short, arg.long.as_deref());
     let name = switch
@@ -595,10 +636,13 @@ fn render_switch_arg(
         .as_deref()
         .or(switch.label.as_deref())
         .unwrap_or("switch");
-    let stype = format!("*{name}");
+    let stype = match &arg.type_name {
+        Some(type_name) => format!("*{type_name}"),
+        None => format!("*{name}"),
+    };
     let desc = arg.desc.as_deref().unwrap_or("");
 
-    render_line(out, &optstr, &stype, desc, false, palette);
+    render_line(out, &optstr, &stype, desc, false, palette, width);
 }
 
 fn option_string(short: Option<char>, long: Option<&str>) -> String {
@@ -617,20 +661,41 @@ fn render_line(
     desc: &str,
     required: bool,
     palette: &Palette,
+    width: usize,
 ) {
     let required_color: &str = if required { palette.req.as_ref() } else { "" };
+    let opt_len = optstr.chars().count();
+    let stype_len = stype.chars().count();
+    let type_pad = 11usize.saturating_sub(stype_len);
 
-    out.push_str(&format!(
-        "{}{:<24}{} {}{:>11}{} {}{}\n",
-        required_color,
-        optstr,
-        palette.reset,
-        palette.acc,
-        stype,
-        palette.reset,
-        desc,
-        palette.reset
-    ));
+    if opt_len > 26 {
+        // Too long for the flag column: keep the type on the first line and
+        // put the description below, aligned with the start of the type.
+        out.push_str(&format!(
+            "{}{}{} {}{:>11}{}\n",
+            required_color, optstr, palette.reset, palette.acc, stype, palette.reset
+        ));
+        let indent = opt_len + 1 + type_pad;
+        out.push_str(&format!(
+            "{}{}{}\n",
+            " ".repeat(indent),
+            desc,
+            palette.reset
+        ));
+    } else {
+        out.push_str(&format!(
+            "{}{:<width$}{} {}{:>11}{} {}{}\n",
+            required_color,
+            optstr,
+            palette.reset,
+            palette.acc,
+            stype,
+            palette.reset,
+            desc,
+            palette.reset,
+            width = width
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -797,6 +862,45 @@ mod tests {
 
             assert!(help.contains("forge build: Compile project targets"));
             assert!(help.contains("-o, --output"));
+        });
+    }
+
+    #[test]
+    fn wraps_long_flags_and_expands_padding() {
+        let spec = r#"{
+            meta { name: "demo" }
+            let a/alpha :flag => ALPHA "Alpha"
+            let very-long-option-name :str "" => LONG "A very long option"
+            let b/beta :flag => BETA "Beta"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let help_spec = HelpSpec::from_command(command);
+            let help = render_help(&help_spec, &[], &config("demo")).unwrap();
+            let lines: Vec<&str> = help.lines().collect();
+
+            let long_idx = lines
+                .iter()
+                .position(|line| line.contains("--very-long-option-name"))
+                .unwrap();
+            assert!(lines[long_idx].trim_end().ends_with("str"));
+            assert_eq!(lines[long_idx + 1].trim_start(), "A very long option");
+
+            let type_col = lines[long_idx].find("str").unwrap();
+            let desc_col = lines[long_idx + 1].find("A very long option").unwrap();
+            assert_eq!(type_col, desc_col);
+
+            let alpha_col = lines
+                .iter()
+                .find(|line| line.contains("--alpha"))
+                .and_then(|line| line.find("flag"))
+                .unwrap();
+            let beta_col = lines
+                .iter()
+                .find(|line| line.contains("--beta"))
+                .and_then(|line| line.find("flag"))
+                .unwrap();
+            assert_eq!(alpha_col, beta_col);
         });
     }
 }
