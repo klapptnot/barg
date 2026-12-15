@@ -49,7 +49,7 @@ fn main() -> ExitCode {
 }
 
 fn cli_program_name() -> String {
-    env::args()
+    env::args_os()
         .next()
         .and_then(|arg| {
             Path::new(&arg)
@@ -60,7 +60,20 @@ fn cli_program_name() -> String {
 }
 
 fn run(config: &RenderConfig) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    let args: Vec<String> = env::args().collect();
+    // `env::args()` panics on non-UTF-8 argv as barg error
+    let mut args: Vec<String> = Vec::new();
+    for (index, arg) in env::args_os().enumerate() {
+        match arg.into_string() {
+            Ok(arg) => args.push(arg),
+            Err(_) => {
+                return Err(Box::new(report::Diagnostic::error(
+                    "barg",
+                    "Invalid argument",
+                    format!("argument {index} is not valid UTF-8"),
+                )));
+            }
+        }
+    }
 
     if args.len() < 2 {
         print_usage(config);
@@ -94,6 +107,12 @@ fn run(config: &RenderConfig) -> Result<ExitCode, Box<dyn std::error::Error>> {
 
     let spec_path = &args[spec_index];
     let user_args = &args[spec_index + 1..];
+    // posix everything after the first `--` is positional
+    let split = user_args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(user_args.len());
+    let parse_args = &user_args[..split];
 
     let source = load_source(spec_path)?;
     let pool = StringPool::new(1 * 1024);
@@ -127,12 +146,12 @@ fn run(config: &RenderConfig) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 color: config.color,
             };
 
-            let (path, next_index) = resolve_path(&help_spec, user_args);
+            let (path, next_index) = resolve_path(&help_spec, parse_args);
             let current_spec = spec_at(&help_spec, &path);
             let command_path = command_path(&help_spec.program, &path);
             let help_flag = current_spec.help.as_ref();
             let wants_help = help_flag.is_some_and(|help| {
-                user_args.iter().any(|arg| {
+                parse_args.iter().any(|arg| {
                     help.short.is_some_and(|short| arg == &format!("-{short}"))
                         || help
                             .long
@@ -147,7 +166,7 @@ fn run(config: &RenderConfig) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
 
             if current_spec.subcommand_required && !current_spec.subcommands.is_empty() {
-                let next = user_args.get(next_index);
+                let next = parse_args.get(next_index);
 
                 if let Some(token) = next.filter(|arg| !arg.starts_with('-')) {
                     let candidates: Vec<String> = current_spec
@@ -181,7 +200,7 @@ fn run(config: &RenderConfig) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 return Ok(ExitCode::from(2));
             }
 
-            let mut hydrate_args: Vec<String> = user_args.to_vec();
+            let mut hydrate_args: Vec<String> = parse_args.to_vec();
             if let Some(help) = help_flag.filter(|help| wants_help && help.ident.is_some()) {
                 hydrate_args.retain(|arg| {
                     !(help.short.is_some_and(|short| arg == &format!("-{short}"))
@@ -191,6 +210,9 @@ fn run(config: &RenderConfig) -> Result<ExitCode, Box<dyn std::error::Error>> {
                             .is_some_and(|long| arg == &format!("--{long}")))
                 });
             }
+
+            // Re-attach the terminator and tail; `hydrate` treats it as spare args.
+            hydrate_args.extend_from_slice(&user_args[split..]);
 
             let mut result = match hydrate(&command, &hydrate_args) {
                 Ok(result) => result,

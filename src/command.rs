@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 
+const MAX_NESTING_DEPTH: usize = 39;
+
 #[derive(Debug)]
 pub struct Command<'a> {
     pub name: &'a str,
@@ -180,13 +182,14 @@ impl<'a> Command<'a> {
     }
 
     pub fn parse(self, parser: &'a Parser) -> Result<Self, Box<dyn Error>> {
-        self.parse_with_types(parser, &HashMap::new())
+        self.parse_with_types(parser, &HashMap::new(), 0)
     }
 
     fn parse_with_types(
         mut self,
         parser: &'a Parser,
         inherited_types: &HashMap<&'a str, TypeId>,
+        depth: usize,
     ) -> Result<Self, Box<dyn Error>> {
         let mut known_types = inherited_types.clone();
         self.line = parser.line();
@@ -205,7 +208,19 @@ impl<'a> Command<'a> {
                 "command" => {
                     parser.expect_whitespace()?;
                     let name = parser.expect_string()?;
-                    let sub = Command::new(Some(name)).parse_with_types(parser, &known_types)?;
+
+                    if depth >= MAX_NESTING_DEPTH {
+                        return parser.fail_with_help(
+                            "これは私たちのセカイを壊してしまう！ (´；ω；｀)",
+                            "Keep nesting to a \x1b[1;3mmemories\x1b[22;23m safe level (e.g. 39)",
+                        );
+                    }
+
+                    let sub = Command::new(Some(name)).parse_with_types(
+                        parser,
+                        &known_types,
+                        depth + 1,
+                    )?;
                     if self.commands.contains_key(name) {
                         return parser.fail_with_help(
                             format!("command `{name}` is declared more than once"),
@@ -371,7 +386,7 @@ impl<'a> Command<'a> {
                     "the `help` directive takes at most one identifier",
                 );
             }
-            ident = Some(token);
+            ident = Some(parser.check_ident(token)?);
         }
 
         self.help = Some(HelpBinding {
@@ -976,7 +991,7 @@ impl<'a> Parameter<'a> {
         parser.expect('=')?;
         parser.expect('>')?;
 
-        self.label = Some(parser.next_token(64)?);
+        self.label = Some(parser.next_ident(64)?);
         self.desc = Some(parser.expect_string()?);
 
         Ok(self)
@@ -1057,10 +1072,10 @@ impl<'a> SwitchGroup<'a> {
         }
         parser.expect('=')?;
         parser.expect('>')?;
-        self.label = Some(parser.next_token(64)?);
+        self.label = Some(parser.next_ident(64)?);
 
         if parser.peek_char()? != '{' {
-            self.value_label = Some(parser.next_token(64)?);
+            self.value_label = Some(parser.next_ident(64)?);
         }
 
         parser.expect('{')?;
@@ -1407,6 +1422,43 @@ mod tests {
         let error = Command::new(None).parse(&parser).unwrap_err();
 
         assert!(error.to_string().contains("a required flag makes no sense"));
+    }
+
+    fn nested_spec(depth: usize) -> String {
+        let mut spec = String::from("{\n  meta { name: \"demo\" }\n");
+        for i in 0..depth {
+            spec.push_str(&format!("  command \"c{i}\" {{\n"));
+        }
+        for _ in 0..depth {
+            spec.push_str("  }\n");
+        }
+        spec.push_str("}\n");
+        spec
+    }
+
+    #[test]
+    fn allows_39_nested_commands() {
+        let spec = nested_spec(39);
+        let pool = StringPool::new(1024);
+        let reader = BufReader::new(Box::new(Cursor::new(spec.into_bytes())) as Box<dyn Read>);
+        let parser = Parser::new(reader, &pool).unwrap();
+
+        assert!(Command::new(None).parse(&parser).is_ok());
+    }
+
+    #[test]
+    fn rejects_40_nested_commands_with_miku() {
+        let spec = nested_spec(40);
+        let pool = StringPool::new(1024);
+        let reader = BufReader::new(Box::new(Cursor::new(spec.into_bytes())) as Box<dyn Read>);
+        let parser = Parser::new(reader, &pool).unwrap();
+        let error = Command::new(None).parse(&parser).unwrap_err();
+        let message = error.to_string();
+
+        assert!(message.contains("セカイ"));
+        assert!(message.contains("memories"));
+        assert!(message.contains("39"));
+        assert!(message.contains("\x1b[1;3mmemories\x1b[22;23m"));
     }
 
     #[test]
