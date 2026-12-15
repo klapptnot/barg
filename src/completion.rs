@@ -94,10 +94,18 @@ pub fn to_nu_json(completions: &[Completion]) -> String {
             out.push(',');
         }
 
+        // A value ending in `=` is a prefix the user continues typing
+        // (e.g. `KEY=`), so do not insert a space after it.
+        let suffix = if completion.value.ends_with('=') {
+            ""
+        } else {
+            " "
+        };
         out.push_str(&format!(
-            "{{\"value\":\"{} \", \"display\": \"{}\", \"description\": \"{}\", \"style\": {{\"fg\": \"{}\"}}}}",
+            "{{\"value\":\"{}{}\", \"display\": \"{}\", \"description\": \"{}\", \"style\": {{\"fg\": \"{}\"}}}}",
             json_escape(&completion.value),
-            json_escape(completion.display()),
+            suffix,
+            json_escape(&completion.display()),
             json_escape(&completion.tsv_description()),
             completion.kind.nu_color()
         ));
@@ -145,7 +153,12 @@ pub fn complete(root: &HelpSpec, args: &[String]) -> Vec<Completion> {
     // A value is expected: complete it, or return nothing (the fixed behavior).
     if let Some(option) = find_option(spec, prev) {
         if option.type_name != "flag" {
-            return complete_values(option, prev, curr);
+            return complete_values(&option.value_completion, prev, curr);
+        }
+    }
+    if let Some(arg) = find_switch_arg(spec, prev) {
+        if arg.type_name.is_some() {
+            return complete_values(&arg.value_completion, prev, curr);
         }
     }
 
@@ -175,16 +188,11 @@ pub fn complete(root: &HelpSpec, args: &[String]) -> Vec<Completion> {
         return Vec::new();
     }
 
-    // Positional shape: suggest enum values for the current positional.
-    if !curr.starts_with('-') {
-        if let Some(completions) = complete_shape(spec, positional_count, curr) {
-            return completions;
-        }
-    }
-
     let show_defaults = spec.show_defaults || root.show_defaults;
-    let mut long_opts = Vec::new();
-    let mut short_opts = Vec::new();
+    let mut required_long = Vec::new();
+    let mut required_short = Vec::new();
+    let mut optional_long = Vec::new();
+    let mut optional_short = Vec::new();
 
     let mut options: Vec<&OptionSpec> = spec.options.iter().collect();
     let mut switches: Vec<&SwitchSpec> = spec.switches.iter().collect();
@@ -209,7 +217,23 @@ pub fn complete(root: &HelpSpec, args: &[String]) -> Vec<Completion> {
         if is_used(args, option.short, option.long.as_deref()) {
             continue;
         }
-        push_option_completions(option, curr, show_defaults, &mut long_opts, &mut short_opts);
+        if option.required {
+            push_option_completions(
+                option,
+                curr,
+                show_defaults,
+                &mut required_long,
+                &mut required_short,
+            );
+        } else {
+            push_option_completions(
+                option,
+                curr,
+                show_defaults,
+                &mut optional_long,
+                &mut optional_short,
+            );
+        }
     }
 
     for switch in switches {
@@ -222,17 +246,58 @@ pub fn complete(root: &HelpSpec, args: &[String]) -> Vec<Completion> {
             continue;
         }
 
+        let (long, short) = if switch.required {
+            (&mut required_long, &mut required_short)
+        } else {
+            (&mut optional_long, &mut optional_short)
+        };
+
         for arg in &switch.args {
-            push_switch_completions(switch, arg, curr, &mut long_opts, &mut short_opts);
+            push_switch_completions(switch, arg, curr, long, short);
         }
     }
 
     if let Some(help) = &spec.help {
-        push_help_completions(help, curr, &mut long_opts, &mut short_opts);
+        push_help_completions(help, curr, &mut optional_long, &mut optional_short);
     }
 
-    long_opts.extend(short_opts);
-    long_opts
+    let has_required = !required_long.is_empty() || !required_short.is_empty();
+
+    // Typing a flag: required flags first, then optional flags, keeping long
+    // and short forms separated.
+    if curr.starts_with('-') {
+        let mut out = Vec::new();
+        out.extend(required_long);
+        out.extend(optional_long);
+        out.extend(required_short);
+        out.extend(optional_short);
+        return out;
+    }
+
+    // Required flags outrank positional args, which outrank optional flags.
+    if has_required {
+        let mut out = Vec::new();
+        out.extend(required_long);
+        out.extend(required_short);
+        return out;
+    }
+
+    if shape_accepts_positional(spec, positional_count) {
+        return complete_shape(spec, positional_count, curr).unwrap_or_default();
+    }
+
+    let mut out = Vec::new();
+    out.extend(optional_long);
+    out.extend(optional_short);
+    out
+}
+
+fn shape_accepts_positional(spec: &HelpSpec, position: usize) -> bool {
+    let Some(shape) = &spec.shape else {
+        return false;
+    };
+
+    position < shape.fixed.len() || shape.variadic.is_some()
 }
 
 fn complete_shape(spec: &HelpSpec, position: usize, curr: &str) -> Option<Vec<Completion>> {
@@ -256,13 +321,16 @@ fn complete_shape(spec: &HelpSpec, position: usize, curr: &str) -> Option<Vec<Co
     Some(
         values
             .iter()
-            .filter(|value| value.to_lowercase().starts_with(&curr))
-            .map(|value| Completion {
-                value: value.clone(),
+            .filter(|item| item.value.to_lowercase().starts_with(&curr))
+            .map(|item| Completion {
+                value: item.value.clone(),
                 display: None,
                 kind: CompletionKind::Value,
                 type_label: "*set".to_string(),
-                description: format!("value for {type_name}"),
+                description: item
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| format!("value for {type_name}")),
             })
             .collect(),
     )
@@ -286,21 +354,44 @@ fn find_option<'a>(spec: &'a HelpSpec, prev: &str) -> Option<&'a OptionSpec> {
     })
 }
 
-fn complete_values(option: &OptionSpec, prev: &str, curr: &str) -> Vec<Completion> {
-    match &option.value_completion {
+fn find_switch_arg<'a>(spec: &'a HelpSpec, prev: &str) -> Option<&'a SwitchArgSpec> {
+    if prev.is_empty() {
+        return None;
+    }
+
+    spec.switches
+        .iter()
+        .flat_map(|switch| switch.args.iter())
+        .find(|arg| {
+            arg.long
+                .as_ref()
+                .map(|long| format!("--{long}") == prev)
+                .unwrap_or(false)
+                || arg
+                    .short
+                    .map(|short| format!("-{short}") == prev)
+                    .unwrap_or(false)
+        })
+}
+
+fn complete_values(value_completion: &ValueCompletion, prev: &str, curr: &str) -> Vec<Completion> {
+    match value_completion {
         ValueCompletion::None => Vec::new(),
         ValueCompletion::Values(values) => {
             let curr = curr.to_lowercase();
 
             values
                 .iter()
-                .filter(|value| value.to_lowercase().starts_with(&curr))
-                .map(|value| Completion {
-                    value: value.clone(),
+                .filter(|item| item.value.to_lowercase().starts_with(&curr))
+                .map(|item| Completion {
+                    value: item.value.clone(),
                     display: None,
                     kind: CompletionKind::Value,
                     type_label: "*set".to_string(),
-                    description: format!("value for {prev}"),
+                    description: item
+                        .description
+                        .clone()
+                        .unwrap_or_else(|| format!("value for {prev}")),
                 })
                 .collect()
         }
@@ -495,13 +586,20 @@ fn push_switch_completions(
     long_opts: &mut Vec<Completion>,
     short_opts: &mut Vec<Completion>,
 ) {
-    let type_label = switch
-        .name
-        .as_deref()
-        .or(switch.label.as_deref())
-        .unwrap_or("switch")
-        .to_string();
+    let type_label = arg.type_name.clone().unwrap_or_else(|| {
+        switch
+            .name
+            .as_deref()
+            .or(switch.label.as_deref())
+            .unwrap_or("switch")
+            .to_string()
+    });
     let description = arg.desc.clone().unwrap_or_default();
+    let kind = if switch.required {
+        CompletionKind::Required
+    } else {
+        CompletionKind::Optional
+    };
 
     if let Some(long) = &arg.long {
         let value = format!("--{long}");
@@ -509,7 +607,7 @@ fn push_switch_completions(
             long_opts.push(Completion {
                 value,
                 display: None,
-                kind: CompletionKind::Optional,
+                kind,
                 type_label: type_label.clone(),
                 description: description.clone(),
             });
@@ -522,7 +620,7 @@ fn push_switch_completions(
             short_opts.push(Completion {
                 value,
                 display: None,
-                kind: CompletionKind::Optional,
+                kind,
                 type_label,
                 description,
             });
@@ -574,7 +672,8 @@ fn help_completions(help: &HelpFlagSpec, curr: &str) -> Vec<Completion> {
 }
 
 fn should_emit_long(curr: &str) -> bool {
-    curr.is_empty() || curr.starts_with("--")
+    // A single `-` is a prefix of both long (`--foo`) and short (`-f`) forms.
+    curr.is_empty() || curr.starts_with('-')
 }
 
 fn should_emit_short(curr: &str) -> bool {
@@ -602,7 +701,14 @@ fn json_escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::help_spec::{OptionSpec, SubcommandSpec, SwitchArgSpec, SwitchSpec};
+    use crate::help_spec::{OptionSpec, SubcommandSpec, SwitchArgSpec, SwitchSpec, ValueItem};
+
+    fn value_item(value: &str) -> ValueItem {
+        ValueItem {
+            value: value.to_string(),
+            description: None,
+        }
+    }
 
     fn subcommand(name: &str, summary: &str) -> SubcommandSpec {
         SubcommandSpec {
@@ -681,9 +787,9 @@ mod tests {
             "filetype",
             "set",
             ValueCompletion::Values(vec![
-                "png".to_string(),
-                "ppm".to_string(),
-                "jpeg".to_string(),
+                value_item("png"),
+                value_item("ppm"),
+                value_item("jpeg"),
             ]),
         )];
 
@@ -748,7 +854,7 @@ mod tests {
         spec.subcommands[1].help.options = vec![option(
             "filetype",
             "set",
-            ValueCompletion::Values(vec!["png".to_string()]),
+            ValueCompletion::Values(vec![value_item("png")]),
         )];
 
         let args = vec![
@@ -784,6 +890,82 @@ mod tests {
     }
 
     #[test]
+    fn completes_enum_option_descriptions() {
+        let spec = r#"{
+            meta { name: "demo" }
+            def types: enum ["jpeg" "JPEG image", "png" "PNG image"]
+            let t/type :types "png" => TYPE "Type"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let help_spec = HelpSpec::from_command(command);
+            let args = vec!["--type".to_string(), String::new()];
+            let completions = complete(&help_spec, &args);
+
+            assert_eq!(completions.len(), 2);
+            assert_eq!(completions[0].value, "jpeg");
+            assert_eq!(completions[0].description, "JPEG image");
+            assert_eq!(completions[1].value, "png");
+            assert_eq!(completions[1].description, "PNG image");
+        });
+    }
+
+    #[test]
+    fn single_letter_option_is_short_only() {
+        let spec = r#"{
+            meta { name: "demo" }
+            let D :flag => DEV "Dev"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let help_spec = HelpSpec::from_command(command);
+            let completions = complete(&help_spec, &["-".to_string()]);
+            let values: Vec<&str> = completions.iter().map(|c| c.value.as_str()).collect();
+
+            assert!(values.contains(&"-D"));
+            assert!(!values.contains(&"--D"));
+        });
+    }
+
+    #[test]
+    fn nu_json_omits_space_after_equals() {
+        let completions = vec![Completion {
+            value: "key=".to_string(),
+            display: None,
+            kind: CompletionKind::Value,
+            type_label: "*set".to_string(),
+            description: "desc".to_string(),
+        }];
+        let json = to_nu_json(&completions);
+
+        assert!(json.contains("\"value\":\"key=\""));
+        assert!(!json.contains("\"value\":\"key= \""));
+    }
+
+    #[test]
+    fn completes_value_taking_switch_values() {
+        let spec = r#"{
+            meta { name: "demo" }
+            def duration: enum ["1d" "1 day", "12h41m" "12h41m"]
+            let switch "mode" => MODE_FLAG MODE_VALUE {
+                r/remove :duration "1d" "Remove duration"
+                a/add :duration "1d" "Add duration"
+            }
+        }"#;
+
+        with_parsed(spec, |command| {
+            let help_spec = HelpSpec::from_command(command);
+            let args = vec!["--remove".to_string(), String::new()];
+            let completions = complete(&help_spec, &args);
+
+            assert_eq!(completions.len(), 2);
+            assert_eq!(completions[0].value, "1d");
+            assert_eq!(completions[0].description, "1 day");
+            assert_eq!(completions[1].value, "12h41m");
+        });
+    }
+
+    #[test]
     fn truncates_pid_descriptions() {
         assert_eq!(truncate_description("short"), "short");
 
@@ -804,11 +986,7 @@ mod tests {
             .find(|(process_pid, _, _)| *process_pid == pid)
             .expect("current process should be listed");
 
-        let completions = complete_values(
-            &option("pid", "pid", ValueCompletion::Pids),
-            "--pid",
-            command,
-        );
+        let completions = complete_values(&ValueCompletion::Pids, "--pid", command);
 
         let completion = completions
             .iter()
@@ -858,16 +1036,21 @@ mod tests {
             switches: vec![SwitchSpec {
                 name: Some("mode".to_string()),
                 label: Some("MODE".to_string()),
+                value_label: None,
                 required: false,
                 args: vec![
                     SwitchArgSpec {
                         short: Some('a'),
                         long: Some("analize".to_string()),
+                        type_name: None,
+                        value_completion: ValueCompletion::None,
                         desc: Some("Analize DB".to_string()),
                     },
                     SwitchArgSpec {
                         short: Some('d'),
                         long: Some("dump".to_string()),
+                        type_name: None,
+                        value_completion: ValueCompletion::None,
                         desc: Some("Dump DB".to_string()),
                     },
                 ],
@@ -911,6 +1094,94 @@ mod tests {
             assert_eq!(completions.len(), 2);
             assert_eq!(completions[0].value, "jpeg");
             assert_eq!(completions[1].value, "png");
+        });
+    }
+
+    #[test]
+    fn single_dash_emits_long_and_short_help() {
+        let spec = HelpSpec {
+            program: "cmd".to_string(),
+            help: Some(builtin_help()),
+            ..Default::default()
+        };
+
+        let completions = complete(&spec, &["-".to_string()]);
+        let values: Vec<&str> = completions.iter().map(|c| c.value.as_str()).collect();
+
+        assert!(values.contains(&"--help"));
+        assert!(values.contains(&"-h"));
+    }
+
+    #[test]
+    fn positional_suppresses_optional_flags() {
+        let spec = r#"{
+            meta { name: "demo" }
+            shape: *str
+            let a/add :str "" => ADD "Add"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let help_spec = HelpSpec::from_command(command);
+            let args = vec!["--add".to_string(), "12h".to_string(), String::new()];
+            let completions = complete(&help_spec, &args);
+
+            assert!(completions.is_empty());
+        });
+    }
+
+    #[test]
+    fn required_options_before_optional() {
+        let spec = r#"{
+            meta { name: "demo" }
+            let z/zed :flag => ZED "Optional"
+            set a/alpha :str => ALPHA "Required"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let help_spec = HelpSpec::from_command(command);
+            let completions = complete(&help_spec, &["--".to_string()]);
+            let values: Vec<&str> = completions.iter().map(|c| c.value.as_str()).collect();
+
+            let alpha = values.iter().position(|value| *value == "--alpha").unwrap();
+            let zed = values.iter().position(|value| *value == "--zed").unwrap();
+            assert!(alpha < zed);
+        });
+    }
+
+    #[test]
+    fn required_flags_outrank_positional_args() {
+        let spec = r#"{
+            meta { name: "demo" }
+            shape: *str
+            set a/add :str => ADD "Add"
+            let f/force :flag => FORCE "Force"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let help_spec = HelpSpec::from_command(command);
+            let completions = complete(&help_spec, &[String::new()]);
+            let values: Vec<&str> = completions.iter().map(|c| c.value.as_str()).collect();
+
+            assert!(values.contains(&"--add"));
+            assert!(values.contains(&"-a"));
+            assert!(!values.contains(&"--force"));
+        });
+    }
+
+    #[test]
+    fn required_flags_sorted_first_with_separated_forms() {
+        let spec = r#"{
+            meta { name: "demo" }
+            set a/add :str => ADD "Add"
+            let f/force :flag => FORCE "Force"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let help_spec = HelpSpec::from_command(command);
+            let completions = complete(&help_spec, &["-".to_string()]);
+            let values: Vec<&str> = completions.iter().map(|c| c.value.as_str()).collect();
+
+            assert_eq!(values, vec!["--add", "--force", "--help", "-a", "-f", "-h"]);
         });
     }
 }

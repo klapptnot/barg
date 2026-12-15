@@ -174,8 +174,16 @@ fn option_signature(param: &Parameter<'_>, types: &HashMap<TypeId, TypeDef<'_>>)
     crate::help::option_signature(param.short, param.long, &type_name(param, types))
 }
 
-fn switch_arg_signature(arg: &SwitchArg<'_>) -> String {
-    crate::help::option_signature(arg.short, arg.long, "flag")
+fn switch_arg_signature(arg: &SwitchArg<'_>, types: &HashMap<TypeId, TypeDef<'_>>) -> String {
+    let type_name = match arg.r#type {
+        Some(ValueType::Custom(id)) => types
+            .get(&id)
+            .map(|type_def| type_def.name.to_string())
+            .unwrap_or_else(|| "custom".to_string()),
+        Some(value_type) => value_type.as_str().to_string(),
+        None => "flag".to_string(),
+    };
+    crate::help::option_signature(arg.short, arg.long, &type_name)
 }
 
 fn type_name(param: &Parameter<'_>, types: &HashMap<TypeId, TypeDef<'_>>) -> String {
@@ -244,39 +252,82 @@ fn hydrate_options(
 
     for group in scope.switches.iter().copied() {
         let label = group.label.unwrap_or("?");
-        let mut found = None;
+        let mut found: Option<(String, String)> = None;
         let mut found_flag: Option<String> = None;
 
         for arg in &group.args {
-            if let Some(FlagMatch::Bare(index)) = find_flag(argv, arg.short, arg.long) {
-                used[index] = true;
+            let Some(matched) = find_flag(argv, arg.short, arg.long) else {
+                continue;
+            };
 
-                let signature = switch_arg_signature(arg);
-                if let Some(previous) = &found_flag {
-                    return Err(HydrateError::ConflictingSwitch {
-                        first: previous.clone(),
-                        second: signature,
-                    });
-                }
+            let (index, inline_value) = match matched {
+                FlagMatch::Bare(index) => (index, None),
+                FlagMatch::Inline(index, value) => (index, Some(value)),
+            };
+            used[index] = true;
 
-                found = Some(arg.value.unwrap_or(""));
-                found_flag = Some(signature);
+            let signature = switch_arg_signature(arg, types);
+            if let Some(previous) = &found_flag {
+                return Err(HydrateError::ConflictingSwitch {
+                    first: previous.clone(),
+                    second: signature,
+                });
             }
+
+            let flag_name = match (arg.long, arg.short) {
+                (Some(long), _) => long.to_string(),
+                (None, Some(short)) => short.to_string(),
+                (None, None) => String::new(),
+            };
+
+            let value = if arg.r#type.is_some() {
+                let raw = match inline_value {
+                    Some(value) => value,
+                    None => {
+                        if let Some(value_index) = next_value_index(argv, index) {
+                            used[value_index] = true;
+                            argv[value_index].clone()
+                        } else if let Some(default) = arg.def {
+                            default.to_string()
+                        } else {
+                            return Err(HydrateError::MissingValue {
+                                option: signature.clone(),
+                            });
+                        }
+                    }
+                };
+                validate_typed_value(types, arg.r#type, signature.clone(), raw)?
+            } else {
+                arg.value.unwrap_or("").to_string()
+            };
+
+            found = Some((flag_name, value));
+            found_flag = Some(signature);
         }
 
         match found {
-            Some(value) => {
-                result.insert(label.to_string(), Value::Scalar(value.to_string()));
+            Some((flag_name, value)) => {
+                if let Some(value_label) = group.value_label {
+                    result.insert(label.to_string(), Value::Scalar(flag_name));
+                    result.insert(value_label.to_string(), Value::Scalar(value));
+                } else {
+                    result.insert(label.to_string(), Value::Scalar(value));
+                }
             }
             None => {
                 if let Some(default) = group.def {
-                    result.insert(label.to_string(), Value::Scalar(default.to_string()));
+                    if let Some(value_label) = group.value_label {
+                        result.insert(label.to_string(), Value::Scalar(String::new()));
+                        result.insert(value_label.to_string(), Value::Scalar(default.to_string()));
+                    } else {
+                        result.insert(label.to_string(), Value::Scalar(default.to_string()));
+                    }
                 } else if group.required {
                     let members = group
                         .args
                         .iter()
                         .map(|arg| SwitchMember {
-                            flag: switch_arg_signature(arg),
+                            flag: switch_arg_signature(arg, types),
                             desc: arg.desc.unwrap_or("").to_string(),
                         })
                         .collect();
@@ -302,7 +353,16 @@ fn validate_value(
     param: &Parameter<'_>,
     value: String,
 ) -> Result<String, HydrateError> {
-    if let Some(ValueType::Custom(id)) = param.r#type {
+    validate_typed_value(types, param.r#type, option_signature(param, types), value)
+}
+
+fn validate_typed_value(
+    types: &HashMap<TypeId, TypeDef<'_>>,
+    value_type: Option<ValueType>,
+    option: String,
+    value: String,
+) -> Result<String, HydrateError> {
+    if let Some(ValueType::Custom(id)) = value_type {
         let type_def = types
             .get(&id)
             .ok_or_else(|| HydrateError::UnknownType(format!("type {}", id.0)))?;
@@ -311,24 +371,24 @@ fn validate_value(
             Ok(Some(transformed)) => Ok(transformed),
             Ok(None) => Ok(value),
             Err(error) => Err(HydrateError::Type {
-                option: option_signature(param, types),
+                option,
                 value: value.clone(),
                 detail: error.to_string(),
             }),
         };
     }
 
-    match param.r#type {
+    match value_type {
         Some(ValueType::Int) | Some(ValueType::Pid) => {
             value.parse::<i64>().map_err(|_| HydrateError::Type {
-                option: option_signature(param, types),
+                option: option.clone(),
                 value: value.clone(),
                 detail: "expected an integer".to_string(),
             })?;
         }
         Some(ValueType::Num) => {
             value.parse::<f64>().map_err(|_| HydrateError::Type {
-                option: option_signature(param, types),
+                option: option.clone(),
                 value: value.clone(),
                 detail: "expected a number".to_string(),
             })?;
@@ -445,7 +505,7 @@ fn recognized_flag(scope: &Scope<'_>, command: &Command<'_>, arg: &str) -> Optio
             if arg.short.is_some_and(|short| name == format!("-{short}"))
                 || arg.long.is_some_and(|long| name == format!("--{long}"))
             {
-                return Some(false);
+                return Some(arg.r#type.is_some() && !inline);
             }
         }
     }
@@ -601,6 +661,41 @@ mod tests {
 
             let argv = vec!["--quality".to_string(), "200".to_string()];
             assert!(hydrate(command, &argv).is_err());
+        });
+    }
+
+    #[test]
+    fn hydrates_value_taking_switch() {
+        let spec = r#"{
+            meta { name: "demo" }
+            def duration: enum ["1d" "1 day", "12h41m" "12h41m"]
+            let switch "mode" => MODE_FLAG MODE_VALUE {
+                r/remove :duration "1d" "Remove duration"
+                a/add :duration "1d" "Add duration"
+            }
+        }"#;
+
+        with_parsed(spec, |command| {
+            let group = command.switch.values().next().unwrap();
+            assert_eq!(group.args[0].def, Some("1d"));
+
+            let argv = vec!["-r".to_string(), "12h41m".to_string()];
+            let result = hydrate(command, &argv).unwrap();
+            assert_eq!(
+                result.get("MODE_FLAG"),
+                Some(&Value::Scalar("remove".to_string()))
+            );
+            assert_eq!(
+                result.get("MODE_VALUE"),
+                Some(&Value::Scalar("12h41m".to_string()))
+            );
+
+            let argv = vec!["-r".to_string()];
+            let result = hydrate(command, &argv).unwrap();
+            assert_eq!(
+                result.get("MODE_VALUE"),
+                Some(&Value::Scalar("1d".to_string()))
+            );
         });
     }
 
