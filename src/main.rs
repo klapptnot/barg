@@ -5,7 +5,7 @@ use barg::help::{
     HelpConfig, colorize, command_path, escape_braces, render_help, resolve_path, spec_at,
     usage_line,
 };
-use barg::help_spec::{HelpSpec, ShapeSpec, SubcommandSpec};
+use barg::help_spec::{HelpFlagSpec, HelpSpec, ShapeSpec, SubcommandSpec};
 use barg::hydrate::{HydrateError, hydrate};
 use barg::parser::{Parser, Source};
 use barg::report::{self, RenderConfig};
@@ -71,6 +71,16 @@ fn run(config: &RenderConfig) -> Result<ExitCode, Box<dyn std::error::Error>> {
         return help_mode(&args, config);
     }
 
+    if args[1] == "-h" || args[1] == "--help" {
+        let help_config = HelpConfig {
+            program: "barg".to_string(),
+            color: config.color,
+        };
+
+        print!("{}", render_help(&cli_help_spec(), &[], &help_config)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+
     if args[1] == "version" {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return Ok(ExitCode::SUCCESS);
@@ -117,7 +127,7 @@ fn run(config: &RenderConfig) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 color: config.color,
             };
 
-            let path = resolve_path(&help_spec, user_args);
+            let (path, next_index) = resolve_path(&help_spec, user_args);
             let current_spec = spec_at(&help_spec, &path);
             let command_path = command_path(&help_spec.program, &path);
             let help_flag = current_spec.help.as_ref();
@@ -137,7 +147,7 @@ fn run(config: &RenderConfig) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
 
             if current_spec.subcommand_required && !current_spec.subcommands.is_empty() {
-                let next = user_args.get(path.len());
+                let next = user_args.get(next_index);
 
                 if let Some(token) = next.filter(|arg| !arg.starts_with('-')) {
                     let candidates: Vec<String> = current_spec
@@ -205,7 +215,7 @@ fn run(config: &RenderConfig) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
             };
 
-            if let Some(ident) = help_flag.and_then(|help| help.ident.as_ref()) {
+            if wants_help && let Some(ident) = help_flag.and_then(|help| help.ident.as_ref()) {
                 result.insert(ident.clone(), EmitterValue::Scalar("true".to_string()));
             }
 
@@ -238,7 +248,7 @@ fn help_mode(
 }
 
 fn print_usage(config: &RenderConfig) {
-    let text = "{err}Usage:{r} barg [run:<fmt>|comp:<fmt>] <file|-> [args...]\n       barg version\n       barg help [run|comp|version|help]";
+    let text = "{err}Usage:{r} barg [run:<fmt>|comp:<fmt>] <file|-> [args...]\n       barg version\n       barg help [run|comp|version|help]\n       barg -h | --help";
     eprintln!("{}", colorize(text, &config.palette));
 }
 
@@ -300,7 +310,12 @@ fn cli_help_spec() -> HelpSpec {
             variadic: Some("args".to_string()),
             ..Default::default()
         }),
-        help: None,
+        help: Some(HelpFlagSpec {
+            short: Some('h'),
+            long: Some("help".to_string()),
+            ident: None,
+            text: "Show this help message and exit".to_string(),
+        }),
         subcommand_required: true,
         subcommands: vec![
             SubcommandSpec {
@@ -357,7 +372,7 @@ fn cli_help_spec() -> HelpSpec {
             },
         ],
         epilog: Some(
-            "{acc}Examples{r}:\n  {cmd}barg{r} run:json spec.barg build --release\n  {cmd}barg{r} comp:tsv spec.barg build --"
+            "{acc}Examples{r}:\n  {cmd}barg{r} run:json spec.barg build --release\n  {cmd}barg{r} comp:tsv spec.barg build --\n\n{acc}Note{r}: -h/--help are treated as help only when they are the file argument."
                 .to_string(),
         ),
         ..Default::default()

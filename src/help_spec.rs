@@ -9,7 +9,9 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 
-use crate::command::{Command, HelpBinding, Parameter, SwitchGroup, TypeDef, ValueType};
+use crate::command::{
+    Command, HelpBinding, Parameter, SwitchGroup, TypeDef, TypeId, TypeKind, ValueType,
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HelpSpec {
@@ -96,14 +98,14 @@ impl HelpSpec {
 
     fn from_command_with_types(
         command: &Command<'_>,
-        inherited: &HashMap<&str, TypeDef<'_>>,
+        inherited: &HashMap<TypeId, TypeDef<'_>>,
         inherited_pinned_options: &[&Parameter<'_>],
         inherited_pinned_switches: &[&SwitchGroup<'_>],
         inherited_help: Option<&HelpBinding<'_>>,
     ) -> Self {
-        let mut types: HashMap<&str, TypeDef<'_>> = inherited.clone();
-        for (name, type_def) in &command.types {
-            types.insert(name, type_def.clone());
+        let mut types: HashMap<TypeId, TypeDef<'_>> = inherited.clone();
+        for (id, type_def) in &command.types {
+            types.insert(*id, type_def.clone());
         }
 
         let scope = command.scope(inherited_pinned_options, inherited_pinned_switches);
@@ -154,24 +156,22 @@ impl HelpSpec {
             .map(|param| OptionSpec {
                 short: param.short,
                 long: param.long.map(str::to_string),
-                type_name: param.type_ref.map(str::to_string).unwrap_or_else(|| {
-                    param
-                        .r#type
-                        .as_ref()
-                        .map(|value_type| value_type.as_str())
-                        .unwrap_or("str")
-                        .to_string()
-                }),
+                type_name: match param.r#type {
+                    Some(ValueType::Custom(id)) => types
+                        .get(&id)
+                        .map(|type_def| type_def.name.to_string())
+                        .unwrap_or_else(|| "custom".to_string()),
+                    Some(value_type) => value_type.as_str().to_string(),
+                    None => "str".to_string(),
+                },
                 required: param.required,
                 default: param.def.map(str::to_string),
                 desc: param.desc.map(str::to_string),
-                value_completion: if param.r#type == Some(ValueType::Pid) {
-                    ValueCompletion::Pids
-                } else {
-                    param
-                        .type_ref
-                        .and_then(|name| types.get(name))
-                        .filter(|type_def| type_def.kind == "enum")
+                value_completion: match param.r#type {
+                    Some(ValueType::Pid) => ValueCompletion::Pids,
+                    Some(ValueType::Custom(id)) => types
+                        .get(&id)
+                        .filter(|type_def| type_def.kind == TypeKind::Enum)
                         .map(|type_def| {
                             ValueCompletion::Values(
                                 type_def
@@ -181,7 +181,8 @@ impl HelpSpec {
                                     .collect(),
                             )
                         })
-                        .unwrap_or(ValueCompletion::None)
+                        .unwrap_or(ValueCompletion::None),
+                    _ => ValueCompletion::None,
                 },
             })
             .collect();
@@ -459,15 +460,18 @@ impl HelpSpec {
     }
 }
 
-fn enum_values(types: &HashMap<&str, TypeDef<'_>>, name: &str) -> Vec<String> {
-    match types.get(name) {
-        Some(type_def) if type_def.kind == "enum" => type_def
-            .args
-            .iter()
-            .map(|value| value.to_string())
-            .collect(),
-        _ => Vec::new(),
-    }
+fn enum_values(types: &HashMap<TypeId, TypeDef<'_>>, name: &str) -> Vec<String> {
+    types
+        .values()
+        .find(|type_def| type_def.name == name && type_def.kind == TypeKind::Enum)
+        .map(|type_def| {
+            type_def
+                .args
+                .iter()
+                .map(|value| value.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn option_sort_key(option: &OptionSpec) -> String {

@@ -2,28 +2,44 @@
   meta {
     name: "forge"
     summary: 'Build and deploy project artifacts'
+    version: "1.0.0"
+    author: "barg"
     show_defaults: true
     subcommand_required: true
-    epilog: "{acc}Examples{r}:\n  {cmd}forge{r} build --profile release\n  {cmd}forge{r} deploy --provider github --token $TOKEN"
+    spare_args_var: 'FORGE_SPARE_ARGS'
+    epilog: "{acc}Examples{r}:\n  {cmd}forge{r} build --profile release --name app\n  {cmd}forge{r} deploy --provider github --token $TOKEN\n  {cmd}forge{r} inspect list"
   }
 
+  # Custom types: regex, enum, range
   def size: "(\d+)x(\d+)" -> "({1}, {2})"
-  def types: enum ["jpeg", "png"]
+  def format: enum ["jpeg", "png", "webp"]
   def quality: range 70..100
 
-  shape: int str!
+  # Help directive: custom flag and text (no ident -> prints help and exits)
+  help h/help "Show this help message and exit"
+
+  # Pinned options cascade to every descendant
+  pin let v/verbose :flag => ENABLE_VERBOSE "Enable verbose logging"
+  pin let q/quiet :flag => ENABLE_QUIET "Suppress non-error output"
+  pin let color :str "auto" => COLOR_MODE "Color mode"
 
   command "build" {
     meta {
       summary: 'Compile project targets'
+      show_defaults: true
     }
 
+    # Disable the help flag in this scope
+    help -
+
+    # Required switch group
     set switch "profile" => BUILD_PROFILE {
       d/debug: "debug" "Compile without optimizations"
       r/release: "release" "Compile with full optimizations"
       p/profiling: "profiling" "Compile with debug symbols and light optimization"
     }
 
+    # Optional switch group with a default
     let switch "target" "native" => BUILD_TARGET {
       w/wasm: "wasm" "Build for WebAssembly"
       l/linux: "linux" "Build Linux binaries"
@@ -31,8 +47,27 @@
       n/native: "native" "Build for current machine"
     }
 
+    # Required option
+    set N/name :str => BUILD_NAME "Build name"
+
+    # Optional options covering every value and custom type
     let o/output :str "./dist" => BUILD_OUTPUT "Output directory"
     let j/jobs :int "4" => BUILD_JOBS "Maximum parallel build jobs"
+    let t/timeout :num "1.5" => BUILD_TIMEOUT "Build timeout in seconds"
+    let s/size :size "1920x1080" => BUILD_SIZE "Target resolution"
+    let f/format :format "png" => BUILD_FORMAT "Output format"
+    let Q/quality :quality "80" => BUILD_QUALITY "Output quality"
+
+    command "clean" {
+      meta {
+        summary: 'Remove build artifacts'
+      }
+
+      # Fixed positional plus a variadic tail
+      shape: int *str
+
+      let a/all :flag => CLEAN_ALL "Remove everything"
+    }
   }
 
   command "deploy" {
@@ -40,9 +75,12 @@
       summary: 'Upload build artifacts'
     }
 
+    # Help flag with an ident: sets HELP=true instead of printing help
+    help H/usage HELP "Show deploy usage"
+
     set switch "provider" => DEPLOY_PROVIDER {
       g/github: "github" "Deploy to GitHub Releases"
-      c/cloudflare: "cloudflare" "Deploy to Cloudflare Pages"
+      f/cloudflare: "cloudflare" "Deploy to Cloudflare Pages"
       s/s3: "s3" "Upload artifacts to Amazon S3"
     }
 
@@ -53,8 +91,44 @@
 
     set t/token :str => API_TOKEN "Deployment authentication token"
     let m/message :str "" => DEPLOY_MESSAGE "Deployment description"
+    let P/pid :pid "1" => DEPLOY_PID "Process id"
   }
 
-  let v/verbose :flag => ENABLE_VERBOSE "Enable verbose logging"
-  let q/quiet :flag => ENABLE_QUIET "Suppress non-error output"
+  command "inspect" {
+    meta {
+      summary: 'Inspect a build'
+    }
+
+    # Unpin an inherited option and redeclare it locally
+    unpin ENABLE_VERBOSE
+    let v/verbose :flag => INSPECT_VERBOSE "Inspect verbosely"
+
+    # Pin help to descendants
+    pin help H/usage "Show inspect usage"
+
+    command "list" {
+      meta {
+        summary: 'List artifacts'
+      }
+
+      # Bare help resets to the builtin, undoing the pinned help above
+      help
+
+      # Variadic-only shape
+      shape: *str
+
+      let a/all :flag => LIST_ALL "List everything"
+    }
+
+    command "show" {
+      meta {
+        summary: 'Show an artifact'
+      }
+
+      # Fixed-only shape
+      shape: str!
+
+      let a/all :flag => SHOW_ALL "Show everything"
+    }
+  }
 }
