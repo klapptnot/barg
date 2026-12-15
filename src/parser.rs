@@ -127,6 +127,7 @@ pub struct Parser<'a> {
     token: RefCell<Option<&'a str>>,
     delim: RefCell<Option<char>>,
     last_position: Cell<(usize, usize)>,
+    next_type_id: Cell<u16>,
     source_name: String,
 }
 
@@ -148,8 +149,21 @@ impl<'a> Parser<'a> {
             token: RefCell::new(None),
             delim: RefCell::new(None),
             last_position: Cell::new((1, 1)),
+            next_type_id: Cell::new(0),
             source_name: "<input>".to_string(),
         }
+    }
+
+    /// Allocate the next custom type id, or `None` once all 256 ids are used.
+    pub fn next_type_id(&self) -> Option<u8> {
+        let id = self.next_type_id.get();
+
+        if id > u8::MAX as u16 {
+            return None;
+        }
+
+        self.next_type_id.set(id + 1);
+        Some(id as u8)
     }
 
     /// Name used in error messages (usually the schema path).
@@ -615,5 +629,23 @@ fn push_byte(hold: &mut Option<String>, buf: &mut [u8; 1024], len: &mut usize, b
         s.push_str(std::str::from_utf8(buf).unwrap_or(""));
         s.push(byte as char);
         *hold = Some(s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::StringPool;
+
+    #[test]
+    fn type_ids_exhaust() {
+        let pool = StringPool::new(64);
+        let parser = Parser::from_source(Source::from_string(String::new()), &pool);
+
+        for _ in 0..=u8::MAX {
+            assert!(parser.next_type_id().is_some());
+        }
+
+        assert!(parser.next_type_id().is_none());
     }
 }

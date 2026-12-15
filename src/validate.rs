@@ -6,7 +6,7 @@
 use std::error::Error;
 use std::fmt;
 
-use crate::command::TypeDef;
+use crate::command::{TypeDef, TypeKind};
 use crate::regex::Regex;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +34,7 @@ impl Error for TypeError {}
 /// `Ok(None)` when it passes unchanged, and `Err` when it is invalid.
 pub fn validate(type_def: &TypeDef, value: &str) -> Result<Option<String>, TypeError> {
     match type_def.kind {
-        "enum" => {
+        TypeKind::Enum => {
             if type_def.args.iter().any(|allowed| *allowed == value) {
                 Ok(None)
             } else {
@@ -44,7 +44,7 @@ pub fn validate(type_def: &TypeDef, value: &str) -> Result<Option<String>, TypeE
                 )))
             }
         }
-        "range" => {
+        TypeKind::Range => {
             let min = parse_i64(type_def.args.first(), "range min")?;
             let max = parse_i64(type_def.args.get(1), "range max")?;
             let number = value
@@ -59,7 +59,7 @@ pub fn validate(type_def: &TypeDef, value: &str) -> Result<Option<String>, TypeE
                 )))
             }
         }
-        "regex" => {
+        TypeKind::Regex => {
             let pattern = type_def.args.first().copied().unwrap_or("");
             let template = type_def.args.get(1).copied().unwrap_or("");
             let regex = Regex::new(pattern).map_err(|e| TypeError::Invalid(e.to_string()))?;
@@ -69,8 +69,6 @@ pub fn validate(type_def: &TypeDef, value: &str) -> Result<Option<String>, TypeE
 
             Ok(Some(caps.expand(template)))
         }
-
-        other => Err(TypeError::UnknownType(other.to_string())),
     }
 }
 
@@ -85,8 +83,9 @@ fn parse_i64(value: Option<&&str>, what: &str) -> Result<i64, TypeError> {
 mod tests {
     use super::*;
 
-    fn ty(kind: &'static str, args: &[&'static str]) -> TypeDef<'static> {
+    fn ty(kind: TypeKind, args: &[&'static str]) -> TypeDef<'static> {
         TypeDef {
+            name: "test",
             kind,
             args: args.to_vec(),
         }
@@ -94,7 +93,7 @@ mod tests {
 
     #[test]
     fn enum_membership() {
-        let t = ty("enum", &["jpeg", "png"]);
+        let t = ty(TypeKind::Enum, &["jpeg", "png"]);
 
         assert_eq!(validate(&t, "png"), Ok(None));
         assert!(validate(&t, "gif").is_err());
@@ -102,7 +101,7 @@ mod tests {
 
     #[test]
     fn range_bounds() {
-        let t = ty("range", &["70", "100"]);
+        let t = ty(TypeKind::Range, &["70", "100"]);
 
         assert_eq!(validate(&t, "85"), Ok(None));
         assert!(validate(&t, "69").is_err());
@@ -112,7 +111,7 @@ mod tests {
 
     #[test]
     fn regex_transform() {
-        let t = ty("regex", &[r"(\d+)x(\d+)", "({1}, {2})"]);
+        let t = ty(TypeKind::Regex, &[r"(\d+)x(\d+)", "({1}, {2})"]);
 
         assert_eq!(
             validate(&t, "1920x1080"),

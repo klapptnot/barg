@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt;
 
-use crate::command::{Command, Parameter, Scope, SwitchArg, SwitchGroup, TypeDef, ValueType};
+use crate::command::{
+    Command, Parameter, Scope, SwitchArg, SwitchGroup, TypeDef, TypeId, ValueType,
+};
 use crate::emitter::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,11 +88,7 @@ pub fn hydrate(
 
     let chain = resolve_subcommands(command, argv);
 
-    let mut types: HashMap<&str, TypeDef<'_>> = command
-        .types
-        .iter()
-        .map(|(name, type_def)| (*name, type_def.clone()))
-        .collect();
+    let mut types: HashMap<TypeId, TypeDef<'_>> = command.types.clone();
 
     let mut pinned_options: Vec<&Parameter<'_>> = Vec::new();
     let mut pinned_switches: Vec<&SwitchGroup<'_>> = Vec::new();
@@ -98,8 +96,8 @@ pub fn hydrate(
 
     for (index, subcommand) in &chain {
         used[*index] = true;
-        for (name, type_def) in &subcommand.types {
-            types.insert(name, type_def.clone());
+        for (id, type_def) in &subcommand.types {
+            types.insert(*id, type_def.clone());
         }
         pinned_options = scope.pinned_options.clone();
         pinned_switches = scope.pinned_switches.clone();
@@ -172,29 +170,28 @@ fn valid_flags(scope: &Scope<'_>) -> Vec<String> {
     flags
 }
 
-fn option_signature(param: &Parameter<'_>) -> String {
-    crate::help::option_signature(param.short, param.long, &type_name(param))
+fn option_signature(param: &Parameter<'_>, types: &HashMap<TypeId, TypeDef<'_>>) -> String {
+    crate::help::option_signature(param.short, param.long, &type_name(param, types))
 }
 
 fn switch_arg_signature(arg: &SwitchArg<'_>) -> String {
     crate::help::option_signature(arg.short, arg.long, "flag")
 }
 
-fn type_name(param: &Parameter<'_>) -> String {
-    param
-        .type_ref
-        .map(str::to_string)
-        .or_else(|| {
-            param
-                .r#type
-                .map(|value_type| value_type.as_str().to_string())
-        })
-        .unwrap_or_else(|| "value".to_string())
+fn type_name(param: &Parameter<'_>, types: &HashMap<TypeId, TypeDef<'_>>) -> String {
+    match param.r#type {
+        Some(ValueType::Custom(id)) => types
+            .get(&id)
+            .map(|type_def| type_def.name.to_string())
+            .unwrap_or_else(|| "custom".to_string()),
+        Some(value_type) => value_type.as_str().to_string(),
+        None => "value".to_string(),
+    }
 }
 
 fn hydrate_options(
     scope: &Scope<'_>,
-    types: &HashMap<&str, TypeDef<'_>>,
+    types: &HashMap<TypeId, TypeDef<'_>>,
     argv: &[String],
     result: &mut BTreeMap<String, Value>,
     used: &mut [bool],
@@ -217,7 +214,7 @@ fn hydrate_options(
                     let value = value_index
                         .map(|value_index| argv[value_index].clone())
                         .ok_or_else(|| HydrateError::MissingValue {
-                            option: option_signature(param),
+                            option: option_signature(param, types),
                         })?;
 
                     let value = validate_value(types, param, value)?;
@@ -235,7 +232,7 @@ fn hydrate_options(
                     result.insert(label.to_string(), Value::Scalar(value));
                 } else if param.required {
                     return Err(HydrateError::MissingRequired {
-                        option: option_signature(param),
+                        option: option_signature(param, types),
                         detail: None,
                     });
                 } else if param.r#type == Some(ValueType::Flag) {
@@ -301,20 +298,20 @@ fn hydrate_options(
 }
 
 fn validate_value(
-    types: &HashMap<&str, TypeDef<'_>>,
+    types: &HashMap<TypeId, TypeDef<'_>>,
     param: &Parameter<'_>,
     value: String,
 ) -> Result<String, HydrateError> {
-    if let Some(type_ref) = param.type_ref {
+    if let Some(ValueType::Custom(id)) = param.r#type {
         let type_def = types
-            .get(type_ref)
-            .ok_or_else(|| HydrateError::UnknownType(type_ref.to_string()))?;
+            .get(&id)
+            .ok_or_else(|| HydrateError::UnknownType(format!("type {}", id.0)))?;
 
         return match crate::validate::validate(type_def, &value) {
             Ok(Some(transformed)) => Ok(transformed),
             Ok(None) => Ok(value),
             Err(error) => Err(HydrateError::Type {
-                option: option_signature(param),
+                option: option_signature(param, types),
                 value: value.clone(),
                 detail: error.to_string(),
             }),
@@ -324,14 +321,14 @@ fn validate_value(
     match param.r#type {
         Some(ValueType::Int) | Some(ValueType::Pid) => {
             value.parse::<i64>().map_err(|_| HydrateError::Type {
-                option: option_signature(param),
+                option: option_signature(param, types),
                 value: value.clone(),
                 detail: "expected an integer".to_string(),
             })?;
         }
         Some(ValueType::Num) => {
             value.parse::<f64>().map_err(|_| HydrateError::Type {
-                option: option_signature(param),
+                option: option_signature(param, types),
                 value: value.clone(),
                 detail: "expected a number".to_string(),
             })?;
@@ -384,29 +381,85 @@ fn next_value_index(argv: &[String], index: usize) -> Option<usize> {
     }
 }
 
-/// Resolve the leading subcommand chain. Commands stack at the left of
-/// options: the chain stops at the first flag or non-subcommand token.
+/// Resolve the leading subcommand chain, skipping flags recognized in the
+/// current scope. Commands stack at the left of options.
 fn resolve_subcommands<'a>(
     root: &'a Command<'a>,
     argv: &[String],
 ) -> Vec<(usize, &'a Command<'a>)> {
     let mut chain = Vec::new();
     let mut current = root;
+    let mut pinned_options: Vec<&'a Parameter<'a>> = Vec::new();
+    let mut pinned_switches: Vec<&'a SwitchGroup<'a>> = Vec::new();
+    let mut scope = current.scope(&pinned_options, &pinned_switches);
+    let mut index = 0;
 
-    for (index, arg) in argv.iter().enumerate() {
+    while index < argv.len() {
+        let arg = &argv[index];
+
         if arg.starts_with('-') {
+            if let Some(takes_value) = recognized_flag(&scope, current, arg) {
+                index += if takes_value && !arg.contains('=') {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
             break;
         }
 
         if let Some(subcommand) = current.commands.get(arg.as_str()) {
             chain.push((index, subcommand));
+            pinned_options = scope.pinned_options.clone();
+            pinned_switches = scope.pinned_switches.clone();
             current = subcommand;
+            scope = current.scope(&pinned_options, &pinned_switches);
+            index += 1;
         } else {
             break;
         }
     }
 
     chain
+}
+
+/// Whether `arg` is a flag in `scope`, and whether it consumes the next
+/// argument as its value.
+fn recognized_flag(scope: &Scope<'_>, command: &Command<'_>, arg: &str) -> Option<bool> {
+    let (name, inline) = match arg.split_once('=') {
+        Some((name, _)) => (name, true),
+        None => (arg, false),
+    };
+
+    for param in &scope.options {
+        if param.short.is_some_and(|short| name == format!("-{short}"))
+            || param.long.is_some_and(|long| name == format!("--{long}"))
+        {
+            return Some(param.r#type != Some(ValueType::Flag) && !inline);
+        }
+    }
+
+    for group in &scope.switches {
+        for arg in &group.args {
+            if arg.short.is_some_and(|short| name == format!("-{short}"))
+                || arg.long.is_some_and(|long| name == format!("--{long}"))
+            {
+                return Some(false);
+            }
+        }
+    }
+
+    if let Some(help) = &command.help {
+        if !help.disabled
+            && (help.short.is_some_and(|short| name == format!("-{short}"))
+                || help.long.is_some_and(|long| name == format!("--{long}")))
+        {
+            return Some(false);
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]

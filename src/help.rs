@@ -23,7 +23,9 @@ use std::borrow::Cow;
 use std::error::Error;
 use std::fmt;
 
-use crate::help_spec::{HelpSpec, OptionSpec, ShapeSpec, SwitchArgSpec, SwitchSpec};
+use crate::help_spec::{
+    HelpSpec, OptionSpec, ShapeSpec, SwitchArgSpec, SwitchSpec, ValueCompletion,
+};
 
 /// ANSI palette used by `barg.sh`.
 ///
@@ -266,15 +268,17 @@ pub fn render_help(
 
         // The help flag is only advertised when the scope binds one.
         if let Some(help) = &spec.help {
-            let flag = option_signature(help.short, help.long.as_deref(), "flag");
-            render_line(
-                &mut out,
-                &format!("  {flag}"),
-                "flag",
-                &help.text,
-                false,
-                &palette,
-            );
+            let option = OptionSpec {
+                short: help.short,
+                long: help.long.clone(),
+                type_name: "flag".to_string(),
+                required: false,
+                default: None,
+                desc: Some(help.text.clone()),
+                value_completion: ValueCompletion::None,
+            };
+
+            render_option(&mut out, &option, &palette, false);
         }
     }
 
@@ -358,26 +362,89 @@ pub fn spec_at<'a>(root: &'a HelpSpec, path: &[&str]) -> &'a HelpSpec {
     spec
 }
 
-/// Walk the leading subcommand chain from `args`. Commands stack at the left
-/// of options, so the chain stops at the first flag or non-subcommand token.
-pub fn resolve_path<'a>(root: &'a HelpSpec, args: &'a [String]) -> Vec<&'a str> {
+/// Walk the leading subcommand chain from `args`, skipping flags that are
+/// recognized in the current scope. Returns the chain and the index of the
+/// first unconsumed token.
+pub fn resolve_path<'a>(root: &'a HelpSpec, args: &'a [String]) -> (Vec<&'a str>, usize) {
     let mut path = Vec::new();
     let mut current = root;
+    let mut index = 0;
 
-    for arg in args {
+    while index < args.len() {
+        let arg = &args[index];
+
         if arg.starts_with('-') {
-            break;
+            match recognized_flag(current, arg) {
+                Some(takes_value) => {
+                    index += if takes_value && !arg.contains('=') {
+                        2
+                    } else {
+                        1
+                    };
+                    continue;
+                }
+                None => break,
+            }
         }
 
         if let Some(subcommand) = current.subcommands.iter().find(|sub| sub.name == *arg) {
             path.push(subcommand.name.as_str());
             current = &subcommand.help;
+            index += 1;
         } else {
             break;
         }
     }
 
-    path
+    (path, index)
+}
+
+/// Whether `arg` is a flag in `spec`'s scope, and whether it consumes the next
+/// argument as its value.
+fn recognized_flag(spec: &HelpSpec, arg: &str) -> Option<bool> {
+    let (name, inline) = match arg.split_once('=') {
+        Some((name, _)) => (name, true),
+        None => (arg, false),
+    };
+
+    for option in &spec.options {
+        if option
+            .short
+            .is_some_and(|short| name == format!("-{short}"))
+            || option
+                .long
+                .as_ref()
+                .is_some_and(|long| name == format!("--{long}"))
+        {
+            return Some(option.type_name != "flag" && !inline);
+        }
+    }
+
+    for switch in &spec.switches {
+        for arg in &switch.args {
+            if arg.short.is_some_and(|short| name == format!("-{short}"))
+                || arg
+                    .long
+                    .as_ref()
+                    .is_some_and(|long| name == format!("--{long}"))
+            {
+                return Some(false);
+            }
+        }
+    }
+
+    if let Some(help) = &spec.help {
+        if help.short.is_some_and(|short| name == format!("-{short}"))
+            || help
+                .long
+                .as_ref()
+                .is_some_and(|long| name == format!("--{long}"))
+        {
+            return Some(false);
+        }
+    }
+
+    None
 }
 
 /// Format an option as `-s, --long <type>` (or the available subset).
@@ -481,9 +548,7 @@ fn render_option(out: &mut String, option: &OptionSpec, palette: &Palette, show_
     let optstr = option_string(option.short, option.long.as_deref());
     let type_name = option.type_name.as_str();
 
-    let stype = if type_name == "flag" {
-        type_name.to_string()
-    } else if option.required {
+    let stype = if option.required {
         format!("<{type_name}>")
     } else {
         type_name.to_string()
@@ -491,28 +556,28 @@ fn render_option(out: &mut String, option: &OptionSpec, palette: &Palette, show_
 
     let mut desc = option.desc.clone().unwrap_or_default();
 
-    if show_defaults {
-        if let Some(default) = &option.default {
-            if !default.is_empty() {
-                let default_str = if type_name == "str" {
-                    let truncated = if default.chars().count() > 45 {
-                        let mut value: String = default.chars().take(44).collect();
-                        value.push('…');
-                        value
-                    } else {
-                        default.clone()
-                    };
-                    format!("{}\"{}\"", palette.str_, truncated)
-                } else {
-                    format!("{}{}", palette.any, default)
-                };
+    if show_defaults
+        && !option.required
+        && let Some(default) = &option.default
+        && !default.is_empty()
+    {
+        let default_str = if type_name == "str" {
+            let truncated = if default.chars().count() > 45 {
+                let mut value: String = default.chars().take(44).collect();
+                value.push('…');
+                value
+            } else {
+                default.clone()
+            };
+            format!("{}\"{}\"", palette.str_, truncated)
+        } else {
+            format!("{}{}", palette.any, default)
+        };
 
-                desc.push_str(&format!(
-                    " ({}def{}: {}{})",
-                    palette.acc, palette.reset, default_str, palette.reset
-                ));
-            }
-        }
+        desc.push_str(&format!(
+            " ({}def{}: {}{})",
+            palette.acc, palette.reset, default_str, palette.reset
+        ));
     }
 
     render_line(out, &optstr, &stype, &desc, option.required, palette);
@@ -540,7 +605,7 @@ fn option_string(short: Option<char>, long: Option<&str>) -> String {
     match (short, long) {
         (Some(short), Some(long)) => format!("  -{short}, --{long}"),
         (Some(short), None) => format!("  -{short}"),
-        (None, Some(long)) => format!("    --{long}"),
+        (None, Some(long)) => format!("      --{long}"),
         (None, None) => "  ".to_string(),
     }
 }

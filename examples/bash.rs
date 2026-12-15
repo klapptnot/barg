@@ -252,7 +252,7 @@ pub extern "C" fn barg_builtin(list: *mut BashWordList) -> i32 {
         }
         Mode::SetVars => {
             let config = RenderConfig::from_env();
-            let path = resolve_path(&help_spec, user_args);
+            let (path, next_index) = resolve_path(&help_spec, user_args);
             let current_spec = spec_at(&help_spec, &path);
             let command_path = command_path(&help_spec.program, &path);
 
@@ -298,7 +298,7 @@ pub extern "C" fn barg_builtin(list: *mut BashWordList) -> i32 {
             }
 
             if current_spec.subcommand_required && !current_spec.subcommands.is_empty() {
-                let next = hydrate_args.get(path.len());
+                let next = user_args.get(next_index);
 
                 if let Some(token) = next.filter(|arg| !arg.starts_with('-')) {
                     let candidates: Vec<String> = current_spec
@@ -352,7 +352,7 @@ pub extern "C" fn barg_builtin(list: *mut BashWordList) -> i32 {
 
             set_variables(result);
 
-            if let Some(ident) = help_flag.and_then(|help| help.ident.as_ref()) {
+            if wants_help && let Some(ident) = help_flag.and_then(|help| help.ident.as_ref()) {
                 set_scalar(ident, "true");
             }
 

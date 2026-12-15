@@ -269,6 +269,48 @@ fn help_disabled_hides_help_completion() {
 }
 
 #[test]
+fn global_flag_before_subcommand() {
+    let output = run(&[
+        "run:json",
+        "-",
+        "--root-opt",
+        "jm",
+        "build",
+        "--output",
+        "out",
+    ]);
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("\"BARG_COMMAND\":[\"demo\",\"build\"]"));
+    assert!(stdout.contains("\"ROOT_OPT\":\"(<<<jm>>>)\""));
+}
+
+#[test]
+fn unknown_global_flag_before_subcommand() {
+    let output = run(&["run:json", "-", "--nope", "build", "--output", "out"]);
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("missing subcommand"));
+}
+
+#[test]
+fn cli_help_flags() {
+    for flag in ["-h", "--help"] {
+        let output = run_args(&[flag]);
+
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("barg: DSL based argument parser")
+        );
+    }
+}
+
+#[test]
 fn unknown_completion_format() {
     let output = run_args(&["comp:nus", "-"]);
 

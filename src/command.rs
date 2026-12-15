@@ -11,7 +11,8 @@ pub struct Command<'a> {
     pub commands: HashMap<&'a str, Command<'a>>,
     pub options: HashMap<&'a str, Parameter<'a>>,
     pub switch: HashMap<&'a str, SwitchGroup<'a>>,
-    pub types: HashMap<&'a str, TypeDef<'a>>,
+    pub types: HashMap<TypeId, TypeDef<'a>>,
+    pub type_names: HashMap<&'a str, TypeId>,
     /// `unpin KEY` directives: (key, line).
     pub unpins: Vec<(&'a str, usize)>,
     /// `help` directive for this scope; `None` means not declared.
@@ -45,8 +46,6 @@ pub struct Parameter<'a> {
     pub long: Option<&'a str>,
     pub label: Option<&'a str>,
     pub r#type: Option<ValueType>,
-    /// Name of a custom `def` type, when `:typename` is not a built-in.
-    pub type_ref: Option<&'a str>,
     pub required: bool,
     pub def: Option<&'a str>,
     pub desc: Option<&'a str>,
@@ -81,6 +80,9 @@ pub struct ParamShape<'a> {
     pub declared: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TypeId(pub u8);
+
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum ValueType {
     Str,
@@ -88,6 +90,7 @@ pub enum ValueType {
     Num,
     Pid,
     Flag,
+    Custom(TypeId),
 }
 
 impl ValueType {
@@ -98,13 +101,22 @@ impl ValueType {
             ValueType::Num => "num",
             ValueType::Pid => "pid",
             ValueType::Flag => "flag",
+            ValueType::Custom(_) => "custom",
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeKind {
+    Enum,
+    Range,
+    Regex,
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub struct TypeDef<'a> {
-    pub kind: &'a str,
+    pub name: &'a str,
+    pub kind: TypeKind,
     pub args: Vec<&'a str>,
 }
 
@@ -150,6 +162,7 @@ impl<'a> Command<'a> {
             options: HashMap::new(),
             switch: HashMap::new(),
             types: HashMap::new(),
+            type_names: HashMap::new(),
             unpins: Vec::new(),
             help: None,
             help_pinned: false,
@@ -157,7 +170,16 @@ impl<'a> Command<'a> {
         }
     }
 
-    pub fn parse(mut self, parser: &'a Parser) -> Result<Self, Box<dyn Error>> {
+    pub fn parse(self, parser: &'a Parser) -> Result<Self, Box<dyn Error>> {
+        self.parse_with_types(parser, &HashMap::new())
+    }
+
+    fn parse_with_types(
+        mut self,
+        parser: &'a Parser,
+        inherited_types: &HashMap<&'a str, TypeId>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut known_types = inherited_types.clone();
         self.line = parser.line();
         let _ = parser.expect('{');
 
@@ -174,7 +196,7 @@ impl<'a> Command<'a> {
                 "command" => {
                     parser.expect_whitespace()?;
                     let name = parser.expect_string()?;
-                    let sub = Command::new(Some(name)).parse(parser)?;
+                    let sub = Command::new(Some(name)).parse_with_types(parser, &known_types)?;
                     if self.commands.contains_key(name) {
                         return parser.fail_with_help(
                             format!("command `{name}` is declared more than once"),
@@ -205,18 +227,27 @@ impl<'a> Command<'a> {
                     parser.expect_whitespace()?;
                     let (name, ntype) = parse_type(parser)?;
 
-                    if self.types.contains_key(name) {
+                    if self.type_names.contains_key(name) {
                         return parser.fail_with_help(
                             format!("type `{name}` is defined more than once"),
                             "rename one of the types",
                         );
                     }
 
-                    self.types.insert(name, ntype);
+                    let Some(id) = parser.next_type_id() else {
+                        return parser.fail_with_help(
+                            "too many custom types",
+                            "a schema may define at most 256 `def` types",
+                        );
+                    };
+                    let id = TypeId(id);
+                    self.type_names.insert(name, id);
+                    self.types.insert(id, ntype);
+                    known_types.insert(name, id);
                 }
                 "let" | "set" => {
                     let is_req = word.starts_with("s");
-                    self.insert_declaration(parser, is_req, false)?;
+                    self.insert_declaration(parser, is_req, false, &known_types)?;
                 }
                 "help" => {
                     self.parse_help(parser, false)?;
@@ -224,8 +255,8 @@ impl<'a> Command<'a> {
                 "pin" => {
                     let kind = parser.next_token(64)?;
                     match kind {
-                        "let" => self.insert_declaration(parser, false, true)?,
-                        "set" => self.insert_declaration(parser, true, true)?,
+                        "let" => self.insert_declaration(parser, false, true, &known_types)?,
+                        "set" => self.insert_declaration(parser, true, true, &known_types)?,
                         "help" => self.parse_help(parser, true)?,
                         _ => {
                             return parser.fail_with_help(
@@ -350,8 +381,9 @@ impl<'a> Command<'a> {
         parser: &'a Parser,
         is_req: bool,
         pinned: bool,
+        known_types: &HashMap<&'a str, TypeId>,
     ) -> Result<(), Box<dyn Error>> {
-        match parse_declaration(parser, is_req, pinned)? {
+        match parse_declaration(parser, is_req, pinned, known_types)? {
             Declaration::Param(param) => {
                 if pinned && param.required {
                     return Err(Box::new(ScopeError {
@@ -419,6 +451,7 @@ fn parse_declaration<'a>(
     parser: &'a Parser,
     is_req: bool,
     pinned: bool,
+    known_types: &HashMap<&'a str, TypeId>,
 ) -> Result<Declaration<'a>, Box<dyn Error>> {
     let kind = parser.stage_token(64)?;
 
@@ -430,7 +463,7 @@ fn parse_declaration<'a>(
         switch.pinned = pinned;
         Ok(Declaration::Switch(switch))
     } else {
-        let mut param = Parameter::new(is_req).parse(parser)?;
+        let mut param = Parameter::new(is_req).parse(parser, known_types)?;
         param.pinned = pinned;
         Ok(Declaration::Param(param))
     }
@@ -858,7 +891,11 @@ impl<'a> Parameter<'a> {
         }
     }
 
-    pub fn parse(mut self, parser: &'a Parser) -> Result<Self, Box<dyn Error>> {
+    pub fn parse(
+        mut self,
+        parser: &'a Parser,
+        known_types: &HashMap<&'a str, TypeId>,
+    ) -> Result<Self, Box<dyn Error>> {
         self.line = parser.line();
 
         let flag = parser.next_token_with(64, true)?;
@@ -884,9 +921,21 @@ impl<'a> Parameter<'a> {
         match map_value_type(type_word) {
             Ok(value_type) => self.r#type = Some(value_type),
             Err(_) => {
-                self.type_ref = Some(type_word);
-                self.r#type = Some(ValueType::Str);
+                let Some(id) = known_types.get(type_word) else {
+                    return parser.fail_with_help(
+                        format!("unknown type `{type_word}`"),
+                        "define it with `def {type_word}: ...` before use",
+                    );
+                };
+                self.r#type = Some(ValueType::Custom(*id));
             }
+        }
+
+        if self.required && self.r#type == Some(ValueType::Flag) {
+            return parser.fail_with_help(
+                "a required flag makes no sense",
+                "use `let` for flags; a flag is `false` unless passed",
+            );
         }
 
         if !self.required && self.r#type != Some(ValueType::Flag) {
@@ -1035,7 +1084,8 @@ pub fn parse_type<'a>(parser: &'a Parser) -> Result<(&'a str, TypeDef<'a>), Box<
             let max = parser.next_token(32)?;
 
             TypeDef {
-                kind: "range",
+                name,
+                kind: TypeKind::Range,
                 args: vec![min, max],
             }
         }
@@ -1066,7 +1116,8 @@ pub fn parse_type<'a>(parser: &'a Parser) -> Result<(&'a str, TypeDef<'a>), Box<
             }
 
             TypeDef {
-                kind: "enum",
+                name,
+                kind: TypeKind::Enum,
                 args: values,
             }
         }
@@ -1082,7 +1133,8 @@ pub fn parse_type<'a>(parser: &'a Parser) -> Result<(&'a str, TypeDef<'a>), Box<
             let transform = parser.expect_string()?;
 
             TypeDef {
-                kind: "regex",
+                name,
+                kind: TypeKind::Regex,
                 args: vec![regex, transform],
             }
         }
@@ -1229,6 +1281,22 @@ mod tests {
                     .contains("collides with pinned `--root-opt`")
             );
         });
+    }
+
+    #[test]
+    fn rejects_required_flag() {
+        let spec = r#"{
+            meta { name: "demo" }
+            set f/force :flag => FORCE "Force"
+        }"#;
+
+        let pool = StringPool::new(1024);
+        let reader =
+            BufReader::new(Box::new(Cursor::new(spec.as_bytes().to_vec())) as Box<dyn Read>);
+        let parser = Parser::new(reader, &pool).unwrap();
+        let error = Command::new(None).parse(&parser).unwrap_err();
+
+        assert!(error.to_string().contains("a required flag makes no sense"));
     }
 
     #[test]
