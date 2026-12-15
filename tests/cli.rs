@@ -322,3 +322,62 @@ fn unknown_completion_format() {
          For more information, try 'barg help'.\n",
     );
 }
+
+const SPARE_SCHEMA: &str = r#"{
+  meta { spare_args_var: "REST" }
+  let a/aa :str "x" => A "Option"
+  shape: *str
+}"#;
+
+#[test]
+fn double_dash_ends_options() {
+    let output = run_with(SPARE_SCHEMA, &["run:json", "-", "-a", "1", "--", "-y", "z"]);
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains(r#""A":"1""#), "{stdout}");
+    assert!(stdout.contains(r#""REST":["-y","z"]"#), "{stdout}");
+    assert!(stdout.contains(r#""REST_COUNT":"2""#), "{stdout}");
+}
+
+#[test]
+fn double_dash_does_not_trigger_help() {
+    let schema = "{ meta { spare_args_var: \"REST\" }\n help h/help \"Help\"\n shape: *str }";
+    let output = run_with(schema, &["run:json", "-", "--", "-h"]);
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains(r#""REST":["-h"]"#), "{stdout}");
+}
+
+#[test]
+fn flag_before_double_dash_still_rejected() {
+    let output = run_with(SPARE_SCHEMA, &["run:json", "-", "-q", "--", "z"]);
+
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn variable_name_cannot_start_with_digit() {
+    let output = run_with("{ let a :str \"x\" => 1X \"d\" }", &["run:bash4", "-"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid variable name `1X`"));
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_argument_is_an_error_not_an_abort() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_barg"))
+        .arg("run:json")
+        .arg("-")
+        .arg(std::ffi::OsStr::from_bytes(b"\xff"))
+        .stdin(Stdio::null())
+        .output()
+        .expect("run barg");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not valid UTF-8"));
+}

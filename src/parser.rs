@@ -220,6 +220,23 @@ impl<'a> Parser<'a> {
         self.next_token_with(max_size, false)
     }
 
+    /// Like [`Parser::next_token`], for names that become shell/Python variables
+    /// (`=> NAME`). Rejects a leading digit, which no emitter can express.
+    pub fn next_ident(&self, max_size: usize) -> Result<&'a str, Box<dyn std::error::Error>> {
+        let tok = self.next_token(max_size)?;
+        self.check_ident(tok)
+    }
+
+    pub fn check_ident(&self, tok: &'a str) -> Result<&'a str, Box<dyn std::error::Error>> {
+        if tok.starts_with(|c: char| c.is_ascii_digit()) {
+            return self.fail_with_help(
+                format!("invalid variable name `{tok}`"),
+                "variable names cannot start with a digit",
+            );
+        }
+        Ok(tok)
+    }
+
     /// Like [`Parser::next_token`], but optionally allows `-` inside the token
     pub fn next_token_with(
         &self,

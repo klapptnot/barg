@@ -83,6 +83,12 @@ pub fn hydrate(
     command: &Command<'_>,
     argv: &[String],
 ) -> Result<BTreeMap<String, Value>, HydrateError> {
+    // posix everything after `--` is positional
+    let (argv, tail) = match argv.iter().position(|arg| arg == "--") {
+        Some(index) => (&argv[..index], &argv[index + 1..]),
+        None => (argv, &argv[..0]),
+    };
+
     let mut result = BTreeMap::new();
     let mut used = vec![false; argv.len()];
 
@@ -118,6 +124,7 @@ pub fn hydrate(
             .enumerate()
             .filter(|(index, arg)| !used[*index] && !arg.starts_with('-'))
             .map(|(_, arg)| arg.clone())
+            .chain(tail.iter().cloned())
             .collect();
 
         result.insert(
@@ -133,7 +140,7 @@ pub fn hydrate(
     let valid_flags = valid_flags(&scope);
 
     for (index, arg) in argv.iter().enumerate() {
-        if !used[index] && arg.starts_with('-') && arg != "--" {
+        if !used[index] && arg.starts_with('-') {
             return Err(HydrateError::UnknownFlag {
                 flag: arg.clone(),
                 suggestion: crate::report::closest(arg, &valid_flags).map(str::to_string),
