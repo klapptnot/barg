@@ -193,7 +193,7 @@ impl<'a> Command<'a> {
     ) -> Result<Self, Box<dyn Error>> {
         let mut known_types = inherited_types.clone();
         self.line = parser.line();
-        let _ = parser.expect('{');
+        parser.expect('{')?;
 
         loop {
             let word = parser.next_token(128)?;
@@ -210,9 +210,9 @@ impl<'a> Command<'a> {
                     let name = parser.expect_string()?;
 
                     if depth >= MAX_NESTING_DEPTH {
-                        return parser.fail_with_help(
+                        return parser.fail_with_styled_help(
                             "これは私たちのセカイを壊してしまう！ (´；ω；｀)",
-                            "Keep nesting to a \x1b[1;3mmemories\x1b[22;23m safe level (e.g. 39)",
+                            "Keep nesting to a {bi}memories{rbi} safe level (e.g. 39)",
                         );
                     }
 
@@ -327,33 +327,30 @@ impl<'a> Command<'a> {
             );
         }
 
-        let token = parser.next_token_with(64, true)?;
+        if parser.peek_char()? == '}' {
+            self.help = Some(HelpBinding::builtin());
+            self.help_pinned = pinned;
+            return Ok(());
+        }
 
-        if token.is_empty() || is_keyword(token) {
-            if !token.is_empty() {
-                parser.stage_set(token);
+        let word = parser.next_word_until(64, true)?;
+
+        if word.is_empty() || is_keyword(word) {
+            if !word.is_empty() {
+                parser.stage_set(word);
             }
             self.help = Some(HelpBinding::builtin());
             self.help_pinned = pinned;
             return Ok(());
         }
 
-        if token == "-" {
+        if word == "-" {
             self.help = Some(HelpBinding::disabled());
             self.help_pinned = pinned;
             return Ok(());
         }
 
-        let delim = parser.take_delim().expect(PARSER_EXPECT);
-        let (short, long) = if delim == '/' {
-            let short = token.chars().next().unwrap();
-            let long = parser.next_token_with(64, true)?;
-            (Some(short), Some(long))
-        } else if token.len() > 1 {
-            (None, Some(token))
-        } else {
-            (Some(token.chars().next().unwrap()), None)
-        };
+        let (short, long) = parser.parse_flag_spec(word)?;
 
         let mut ident = None;
         let mut text = None;
@@ -477,16 +474,16 @@ fn parse_declaration<'a>(
     pinned: bool,
     known_types: &HashMap<&'a str, TypeId>,
 ) -> Result<Declaration<'a>, Box<dyn Error>> {
-    let kind = parser.stage_token(64)?;
+    let kind = parser.next_word_until(64, false)?;
 
     if kind == "switch" {
-        parser.stage_clear();
         parser.expect_whitespace()?;
 
         let mut switch = SwitchGroup::new(is_req).parse(parser, known_types)?;
         switch.pinned = pinned;
         Ok(Declaration::Switch(switch))
     } else {
+        parser.stage_set(kind);
         let mut param = Parameter::new(is_req).parse(parser, known_types)?;
         param.pinned = pinned;
         Ok(Declaration::Param(param))
@@ -944,22 +941,9 @@ impl<'a> Parameter<'a> {
     ) -> Result<Self, Box<dyn Error>> {
         self.line = parser.line();
 
-        let flag = parser.next_token_with(64, true)?;
-        let delim = parser.take_delim().expect(PARSER_EXPECT);
-
-        self.long = if delim == '/' {
-            if flag.len() > 1 {
-                return parser.fail("Short flag cannot be longer than a single character");
-            }
-            self.short = flag.chars().next();
-
-            Some(parser.next_token_with(64, true)?)
-        } else if flag.len() == 1 {
-            self.short = flag.chars().next();
-            None
-        } else {
-            Some(flag)
-        };
+        let (short, long) = parser.next_flag_spec(64, false)?;
+        self.short = short;
+        self.long = long;
 
         parser.expect(':')?;
         let type_word = parser.next_token(16)?;
@@ -1081,34 +1065,20 @@ impl<'a> SwitchGroup<'a> {
         parser.expect('{')?;
 
         loop {
-            let flag = parser.next_token_with(64, true)?;
-            let d = parser.take_delim().expect(PARSER_EXPECT);
-
-            if '}' == d {
+            if parser.peek_char()? == '}' {
+                parser.get_char()?;
                 break;
             }
 
+            let (short, long) = parser.next_flag_spec(64, true)?;
+
             let mut arg = SwitchArg {
-                short: None,
-                long: None,
+                short,
+                long,
                 value: None,
                 r#type: None,
                 def: None,
                 desc: None,
-            };
-
-            arg.long = if d == '/' {
-                if flag.len() > 1 {
-                    return parser.fail("Short flag cannot be longer than a single character");
-                }
-                arg.short = flag.chars().next();
-
-                Some(parser.next_token_with(64, true)?)
-            } else if flag.len() == 1 {
-                arg.short = flag.chars().next();
-                None
-            } else {
-                Some(flag)
             };
 
             parser.expect(':')?;
@@ -1458,7 +1428,153 @@ mod tests {
         assert!(message.contains("セカイ"));
         assert!(message.contains("memories"));
         assert!(message.contains("39"));
-        assert!(message.contains("\x1b[1;3mmemories\x1b[22;23m"));
+        assert!(message.contains("{bi}memories{rbi}"));
+
+        let colored =
+            crate::report::render_schema_error(&*error, &crate::help::Palette::ANSI).unwrap();
+        assert!(colored.contains("\x1b[1;3mmemories\x1b[22;23m"));
+
+        let plain =
+            crate::report::render_schema_error(&*error, &crate::help::Palette::PLAIN).unwrap();
+        assert!(!plain.contains('\x1b'));
+        assert!(plain.contains("memories"));
+    }
+
+    #[test]
+    fn rejects_utf8_label_with_full_char() {
+        let spec = r#"{
+            meta { name: "demo" }
+            let a :str "x" => é "d"
+        }"#;
+
+        let pool = StringPool::new(1024);
+        let reader =
+            BufReader::new(Box::new(Cursor::new(spec.as_bytes().to_vec())) as Box<dyn Read>);
+        let parser = Parser::new(reader, &pool).unwrap();
+        let error = Command::new(None).parse(&parser).unwrap_err();
+        let message = error.to_string();
+
+        assert!(message.contains("invalid variable name `é`"));
+        assert!(!message.contains('Ã'));
+    }
+
+    #[test]
+    fn supports_utf8_flag_name() {
+        let spec = r#"{
+            meta { name: "demo" }
+            let aé :str "x" => A "d"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let param = command.options.get("A").unwrap();
+            assert_eq!(param.long, Some("aé"));
+            assert_eq!(param.short, None);
+        });
+    }
+
+    #[test]
+    fn supports_utf8_short_flags() {
+        with_parsed(
+            r#"{
+                meta { name: "demo" }
+                let é :str "x" => A "d"
+            }"#,
+            |command| {
+                let a = command.options.get("A").unwrap();
+                assert_eq!(a.short, Some('é'));
+                assert_eq!(a.long, None);
+            },
+        );
+
+        with_parsed(
+            r#"{
+                meta { name: "demo" }
+                let é/ü :str "x" => A "d"
+            }"#,
+            |command| {
+                let a = command.options.get("A").unwrap();
+                assert_eq!(a.short, Some('é'));
+                assert_eq!(a.long, Some("ü"));
+            },
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_flag_names() {
+        for name in ["a$", "a!", "a$b", "a@b", "a.b", "a/b$"] {
+            let spec =
+                format!("{{\n meta {{ name: \"demo\" }}\n let {name} :str \"x\" => A \"d\"\n}}\n");
+            let pool = StringPool::new(1024);
+            let reader = BufReader::new(Box::new(Cursor::new(spec.into_bytes())) as Box<dyn Read>);
+            let parser = Parser::new(reader, &pool).unwrap();
+            let error = Command::new(None).parse(&parser).unwrap_err();
+            let message = error.to_string();
+
+            assert!(
+                message.contains(&format!("invalid flag name `{name}`")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn unterminated_string_has_location_and_help() {
+        let spec = "{\n meta { name: \"x\n}\n";
+        let pool = StringPool::new(1024);
+        let reader =
+            BufReader::new(Box::new(Cursor::new(spec.as_bytes().to_vec())) as Box<dyn Read>);
+        let parser = Parser::new(reader, &pool).unwrap();
+        let error = Command::new(None).parse(&parser).unwrap_err();
+        let message = error.to_string();
+
+        assert!(message.contains("error: "));
+        assert!(message.contains("unterminated string"));
+        assert!(message.contains("help: "));
+    }
+
+    #[test]
+    fn reports_offending_char_for_missing_block() {
+        let spec = "é{ }\n";
+        let pool = StringPool::new(1024);
+        let reader =
+            BufReader::new(Box::new(Cursor::new(spec.as_bytes().to_vec())) as Box<dyn Read>);
+        let parser = Parser::new(reader, &pool).unwrap();
+        let error = Command::new(None).parse(&parser).unwrap_err();
+        let message = error.to_string();
+
+        assert!(message.contains("expected '{', found 'é'"));
+    }
+
+    #[test]
+    fn reports_full_invalid_ident() {
+        for (name, spec) in [
+            (
+                "A-B",
+                r#"{
+                    meta { name: "demo" }
+                    let a :str "x" => A-B "d"
+                }"#,
+            ),
+            (
+                "A.B",
+                r#"{
+                    meta { name: "demo" }
+                    let a :str "x" => A.B "d"
+                }"#,
+            ),
+        ] {
+            let pool = StringPool::new(1024);
+            let reader =
+                BufReader::new(Box::new(Cursor::new(spec.as_bytes().to_vec())) as Box<dyn Read>);
+            let parser = Parser::new(reader, &pool).unwrap();
+            let error = Command::new(None).parse(&parser).unwrap_err();
+            let message = error.to_string();
+
+            assert!(
+                message.contains(&format!("invalid variable name `{name}`")),
+                "{message}"
+            );
+        }
     }
 
     #[test]

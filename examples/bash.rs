@@ -12,11 +12,9 @@
 
 use std::ffi::{CStr, CString};
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::raw::c_char;
 use std::ptr;
-
-use memmap2::Mmap;
 
 use barg::command::Command;
 use barg::completion::{complete, to_nu_json, to_tsv};
@@ -173,7 +171,7 @@ pub extern "C" fn barg_builtin(list: *mut BashWordList) -> i32 {
         // SAFETY: `first` points into the Bash word list, which outlives this call.
         unsafe { Source::from_borrowed(first) }
     } else {
-        let file = match File::open(first) {
+        let mut file = match File::open(first) {
             Ok(file) => file,
             Err(error) => {
                 eprintln!("barg: cannot open '{first}': {error}");
@@ -181,21 +179,13 @@ pub extern "C" fn barg_builtin(list: *mut BashWordList) -> i32 {
             }
         };
 
-        let mmap = match unsafe { Mmap::map(&file) } {
-            Ok(mmap) => mmap,
-            Err(error) => {
-                eprintln!("barg: cannot read '{first}': {error}");
-                return 1;
-            }
-        };
-
-        match Source::from_mmap(mmap) {
-            Ok(source) => source,
-            Err(error) => {
-                eprintln!("barg: invalid schema '{first}': {error}");
-                return 1;
-            }
+        let mut input = String::new();
+        if let Err(error) = file.read_to_string(&mut input) {
+            eprintln!("barg: cannot read '{first}': {error}");
+            return 1;
         }
+
+        Source::from_string(input)
     };
 
     let pool = StringPool::new(1024);
