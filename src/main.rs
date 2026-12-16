@@ -7,10 +7,10 @@ use barg::help::{
 };
 use barg::help_spec::{HelpFlagSpec, HelpSpec, ShapeSpec, SubcommandSpec};
 use barg::hydrate::{HydrateError, hydrate};
-use barg::parser::{Parser, Source};
+use barg::parser::{ParseError, Parser, Source};
 use barg::report::{self, RenderConfig};
 use barg::types::StringPool;
-use memmap2::Mmap;
+
 use std::env;
 use std::fs::File;
 use std::io::{self, Read};
@@ -276,12 +276,26 @@ fn print_usage(config: &RenderConfig) {
 
 fn load_source(spec_path: &str) -> Result<Source, Box<dyn std::error::Error>> {
     if spec_path == "-" {
-        let mut input = String::new();
-        io::stdin().read_to_string(&mut input)?;
-        return Ok(Source::from_string(input));
+        let mut bytes = Vec::new();
+        io::stdin().read_to_end(&mut bytes)?;
+        let text = std::str::from_utf8(&bytes).map_err(|error| {
+            let offset = error.valid_up_to();
+            let line = 1 + bytes[..offset]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count();
+            Box::new(ParseError {
+                source: "<stdin>".to_string(),
+                line,
+                message: format!("invalid UTF-8 at byte {offset}"),
+                help: Some("the schema must be valid UTF-8".to_string()),
+                raw: false,
+            }) as Box<dyn std::error::Error>
+        })?;
+        return Ok(Source::from_string(text.to_string()));
     }
 
-    let file = File::open(spec_path).map_err(|error| {
+    let mut file = File::open(spec_path).map_err(|error| {
         Box::new(
             report::Diagnostic::error(
                 "barg",
@@ -292,24 +306,31 @@ fn load_source(spec_path: &str) -> Result<Source, Box<dyn std::error::Error>> {
         ) as Box<dyn std::error::Error>
     })?;
 
-    let mmap = unsafe { Mmap::map(&file) }.map_err(|error| {
-        Box::new(report::Diagnostic::error(
+    let mut input = String::new();
+    match file.read_to_string(&mut input) {
+        Ok(_) => Ok(Source::from_string(input)),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            let bytes = std::fs::read(spec_path)?;
+            let utf8_error = std::str::from_utf8(&bytes).unwrap_err();
+            let offset = utf8_error.valid_up_to();
+            let line = 1 + bytes[..offset]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count();
+            Err(Box::new(ParseError {
+                source: spec_path.to_string(),
+                line,
+                message: format!("invalid UTF-8 at byte {offset}"),
+                help: Some("the schema must be valid UTF-8".to_string()),
+                raw: false,
+            }) as Box<dyn std::error::Error>)
+        }
+        Err(error) => Err(Box::new(report::Diagnostic::error(
             "barg",
             "Cannot read schema",
             format!("{}: {error}", escape_braces(spec_path)),
-        )) as Box<dyn std::error::Error>
-    })?;
-
-    Source::from_mmap(mmap).map_err(|error| {
-        Box::new(
-            report::Diagnostic::error(
-                "barg",
-                "Invalid schema",
-                format!("{}: {error}", escape_braces(spec_path)),
-            )
-            .with_help("the schema must be valid UTF-8"),
-        ) as Box<dyn std::error::Error>
-    })
+        )) as Box<dyn std::error::Error>),
+    }
 }
 
 fn source_name(spec_path: &str) -> &str {

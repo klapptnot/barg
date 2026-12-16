@@ -1,6 +1,6 @@
 [package]
 name = "barg"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2024"
 rust-version = "1.87"
 
@@ -8,8 +8,6 @@ rust-version = "1.87"
 name = "bash"
 crate-type = ["cdylib"]
 
-[dependencies]
-memmap2 = "0.9"
 
 [profile.release]
 panic = 'abort'

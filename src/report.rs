@@ -300,6 +300,7 @@ pub fn render_schema_error(err: &(dyn Error + 'static), palette: &Palette) -> Op
             &error.message,
             error.help.as_deref(),
             palette,
+            error.raw,
         ));
     }
 
@@ -310,6 +311,7 @@ pub fn render_schema_error(err: &(dyn Error + 'static), palette: &Palette) -> Op
             &error.message,
             error.help.as_deref(),
             palette,
+            false,
         ));
     }
 
@@ -333,16 +335,27 @@ fn render_schema_message(
     message: &str,
     help: Option<&str>,
     palette: &Palette,
+    raw: bool,
 ) -> String {
+    let message = if raw {
+        message.to_string()
+    } else {
+        escape_braces(message)
+    };
     let mut text = format!(
         "{{err}}error:{{r}} {}:{}: {}",
         escape_braces(source),
         line,
-        escape_braces(message)
+        message
     );
 
     if let Some(help) = help {
-        text.push_str(&format!("\n{{acc}}help:{{r}} {}", escape_braces(help)));
+        let help = if raw {
+            help.to_string()
+        } else {
+            escape_braces(help)
+        };
+        text.push_str(&format!("\n{{acc}}help:{{r}} {help}"));
     }
 
     colorize(&text, palette)

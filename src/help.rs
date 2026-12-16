@@ -42,6 +42,8 @@ pub struct Palette {
     pub any: Cow<'static, str>,
     pub reset: Cow<'static, str>,
     pub bold: Cow<'static, str>,
+    pub bold_italic: Cow<'static, str>,
+    pub reset_bold_italic: Cow<'static, str>,
 }
 
 impl Palette {
@@ -54,6 +56,8 @@ impl Palette {
         any: Cow::Borrowed("\x1b[38;5;3m"),
         reset: Cow::Borrowed("\x1b[0m"),
         bold: Cow::Borrowed("\x1b[1m"),
+        bold_italic: Cow::Borrowed("\x1b[1;3m"),
+        reset_bold_italic: Cow::Borrowed("\x1b[22;23m"),
     };
 
     pub const PLAIN: Self = Self {
@@ -65,6 +69,8 @@ impl Palette {
         any: Cow::Borrowed(""),
         reset: Cow::Borrowed(""),
         bold: Cow::Borrowed(""),
+        bold_italic: Cow::Borrowed(""),
+        reset_bold_italic: Cow::Borrowed(""),
     };
 
     /// Resolve the palette, honoring `BARG_COLOR_PALETTE` when colors are on.
@@ -541,6 +547,8 @@ pub fn colorize(text: &str, palette: &Palette) -> String {
             "err" => Some(palette.err.as_ref()),
             "str" => Some(palette.str_.as_ref()),
             "any" => Some(palette.any.as_ref()),
+            "bi" => Some(palette.bold_italic.as_ref()),
+            "rbi" => Some(palette.reset_bold_italic.as_ref()),
             _ => None,
         };
 
@@ -755,6 +763,16 @@ mod tests {
     #[test]
     fn colorize_plain_strips_placeholders() {
         assert_eq!(colorize("{acc}Examples{r}", &Palette::PLAIN), "Examples");
+    }
+
+    #[test]
+    fn colorizes_bold_italic() {
+        let palette = Palette::from_spec("1:2:3:4:5:6");
+        assert_eq!(
+            colorize("{bi}memories{rbi}", &palette),
+            "\x1b[1;3mmemories\x1b[22;23m"
+        );
+        assert_eq!(colorize("{bi}memories{rbi}", &Palette::PLAIN), "memories");
     }
 
     #[test]
