@@ -255,7 +255,7 @@ fn help_disabled_passes_help_through() {
     assert!(output.stderr.is_empty());
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "{\"BARG_COMMAND\":[\"demo\",\"x\"],\"HELP\":\"true\"}"
+        "{\"BARG_COMMAND\":[\"demo\",\"x\"],\"BARG_SPARE\":[],\"BARG_SPARE_COUNT\":\"0\",\"HELP\":\"true\"}"
     );
 }
 
@@ -358,6 +358,23 @@ fn flag_before_double_dash_still_rejected() {
 }
 
 #[test]
+fn empty_spare_args_var_is_rejected() {
+    let schema = r#"{
+        meta { name: "t" spare_args_var: "" }
+        shape: *str
+    }"#;
+    let output = run_with(schema, &["run:json", "-", "item007"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "stdout should be empty");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("`spare_args_var` cannot be empty"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn variable_name_cannot_start_with_digit() {
     let output = run_with("{ let a :str \"x\" => 1X \"d\" }", &["run:bash4", "-"]);
 
@@ -380,4 +397,250 @@ fn non_utf8_argument_is_an_error_not_an_abort() {
 
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("not valid UTF-8"));
+}
+
+const LIST_SCHEMA: &str = r#"{
+  meta { name: "demo" }
+  def coord: "(-?\d+)x(-?\d+)" -> "({1}, {2})"
+  def coords: list coord
+  def color: enum ["red", "green", "blue"]
+  def colors: list color
+  let c/coords :coords => COORDINATES "Coordinates"
+  let C/colors :colors => COLORS "Colors"
+  set r/req :coords => REQUIRED "Required coords"
+}"#;
+
+#[test]
+fn list_option_repeated_json() {
+    let output = run_with(
+        LIST_SCHEMA,
+        &["run:json", "-", "-r", "1x1", "-c", "2x32", "-c", "43x57"],
+    );
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(r#""COORDINATES":["(2, 32)","(43, 57)"]"#),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn list_option_absent_bash4() {
+    let output = run_with(LIST_SCHEMA, &["run:bash4", "-", "-r", "1x1"]);
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("declare -a COORDINATES=()"), "{stdout}");
+    assert!(stdout.contains("declare -a COLORS=()"), "{stdout}");
+}
+
+#[test]
+fn list_option_default_rejected() {
+    let schema = r#"{
+        meta { name: "demo" }
+        def tags: list str
+        let t/tag :tags "x" => TAGS "Tags"
+    }"#;
+    let output = run_with(schema, &["run:json", "-"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "stdout should be empty");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("list types take no default"));
+}
+
+#[test]
+fn list_option_required_missing() {
+    let output = run_with(LIST_SCHEMA, &["run:json", "-"]);
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the following required option was not provided:"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("-r, --req <coord...>"), "{stderr}");
+}
+
+#[test]
+fn list_option_joint_forms() {
+    let output = run_with(
+        LIST_SCHEMA,
+        &["run:json", "-", "-r", "1x1", "-c2x32", "--coords=43x57"],
+    );
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(r#""COORDINATES":["(2, 32)","(43, 57)"]"#),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn list_option_enum_element() {
+    let output = run_with(
+        LIST_SCHEMA,
+        &["run:json", "-", "-r", "1x1", "-C", "red", "-C", "blue"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains(r#""COLORS":["red","blue"]"#), "{stdout}");
+
+    let output = run_with(LIST_SCHEMA, &["run:json", "-", "-r", "1x1", "-C", "pink"]);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("invalid value 'pink' for '-C, --colors <color...>'"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn list_flag_rejected() {
+    let schema = r#"{
+        meta { name: "demo" }
+        def flags: list flag
+    }"#;
+    let output = run_with(schema, &["run:json", "-"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("`list` cannot wrap `flag`"));
+}
+
+#[test]
+fn list_option_completion() {
+    let output = run_with(LIST_SCHEMA, &["comp:tsv", "-", "-C", ""]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("red\t3"), "{stdout}");
+    assert!(stdout.contains("green\t3"), "{stdout}");
+    assert!(stdout.contains("blue\t3"), "{stdout}");
+
+    let output = run_with(
+        LIST_SCHEMA,
+        &["comp:tsv", "-", "-r", "1x1", "-C", "red", "-"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("--colors"), "{stdout}");
+    assert!(stdout.contains("-C"), "{stdout}");
+}
+
+#[test]
+fn fixed_shape_without_sentinel() {
+    let schema = r#"{
+        meta { name: "t" spare_args_var: "SPARE" }
+        shape: int str
+    }"#;
+
+    let output = run_with(schema, &["run:json", "-", "1", "a"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains(r#""SPARE":["1","a"]"#), "{stdout}");
+
+    let output = run_with(schema, &["run:json", "-", "1", "a", "2"]);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("expected exactly 2 positional argument(s), got 3"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn shape_ends_at_newline() {
+    let schema = r#"{
+        meta { name: "t" spare_args_var: "SPARE" }
+        shape: int str
+        let v/verbose :flag => V "Verbose"
+    }"#;
+
+    let output = run_with(schema, &["run:json", "-", "1", "a"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains(r#""SPARE":["1","a"]"#), "{stdout}");
+    assert!(stdout.contains(r#""V":"false""#), "{stdout}");
+}
+
+#[test]
+fn shape_bang_is_rejected() {
+    let schema = r#"{
+        meta { name: "t" }
+        shape: str!
+    }"#;
+
+    let output = run_with(schema, &["run:json", "-", "a"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unexpected `!` in shape"), "{stderr}");
+}
+
+#[test]
+fn def_list_missing_type_sees_newline() {
+    let schema = "{\ndef my: list # shh\nlet was-taken-as-type :flag => MAM\n}";
+    let output = run_with(schema, &["run:json", "-"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("expected a type after `list`"), "{stderr}");
+
+    let schema = "{\ndef my: list # shh\n}";
+    let output = run_with(schema, &["run:json", "-"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("expected a type after `list`"), "{stderr}");
+}
+
+#[test]
+fn def_enum_bracket_must_be_on_same_line() {
+    let schema = "{\ndef my: enum\n[\"a\"]\n}";
+    let output = run_with(schema, &["run:json", "-"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("expected '[', found end of line"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn def_enum_contents_can_be_multiline() {
+    let schema = r#"{
+        def my: enum [
+            "a" "desc a",
+            "b" "desc b"
+        ]
+        let x/x :my "a" => X "x"
+    }"#;
+    let output = run_with(schema, &["run:json", "-", "-x", "b"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains(r#""X":"b""#), "{stdout}");
+}
+
+#[test]
+fn def_range_missing_max_sees_newline() {
+    let schema = "{\ndef my: range 1..\nlet x/x :str \"a\" => X \"x\"\n}";
+    let output = run_with(schema, &["run:json", "-"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("expected a range maximum"), "{stderr}");
+}
+
+#[test]
+fn def_regex_keyword_form() {
+    let schema = r#"{
+        meta { name: "demo" }
+        def coord: regex "(-?[0-9]+)x(-?[0-9]+)" -> "({1}, {2})"
+        def coords: list coord
+        let c/coords :coords => COORDINATES "Coordinates"
+    }"#;
+    let output = run_with(schema, &["run:json", "-", "-c", "2x32", "-c", "43x57"]);
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(r#""COORDINATES":["(2, 32)","(43, 57)"]"#),
+        "{stdout}"
+    );
 }

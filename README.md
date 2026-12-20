@@ -17,7 +17,7 @@ Runtime behavior is implemented:
 - output emitters: `bash3`, `bash4`, `python3`, `json`
 - help generation (colors, defaults, epilogs, shapes, dynamic flag padding/wrapping)
 - completions: TSV and Nushell JSON (enum values with descriptions, pids, switch values)
-- custom type validation (`enum`, `range`, regex, `files`, `folder`, `git`, `path`)
+- custom type validation (`enum`, `range`, regex, `list`)
 
 ### Why no compiled mode?
 
@@ -151,6 +151,8 @@ help: wrap the value in single or double quotes
   def format: enum ["jpeg" "JPEG image", "png" "PNG image"]
   def quality: range 70..100
   def duration: enum ["1d" "1 day", "1h" "1 hour"]
+  def coord: "(-?\d+)x(-?\d+)" -> "({1}, {2})"
+  def coords: list coord
 
   help h/help "Show this help message and exit"
   pin let v/verbose :flag => ENABLE_VERBOSE "Enable verbose logging"
@@ -172,6 +174,7 @@ help: wrap the value in single or double quotes
     let j/jobs :int "4" => BUILD_JOBS "Maximum parallel build jobs"
     let f/format :format "png" => BUILD_FORMAT "Output format"
     let Q/quality :quality "80" => BUILD_QUALITY "Output quality"
+    let c/coords :coords => COORDINATES "Coordinates to send"
   }
 
   command "deploy" {
@@ -187,13 +190,13 @@ help: wrap the value in single or double quotes
 
 - `meta { ... }` — name, summary, version, author, defaults, subcommand
   requirement, epilog, spare args.
-- `shape: ...` — positional shape (`int *str`, `str!`).
+- `shape: ...` — positional shape (`int *str`, `str`).
 - `command "name" { ... }` — nested commands.
-- `set` / `let` — required / optional options; `let` requires a default string.
+- `set` / `let` — required / optional options; `let` requires a default string
+  (except list types, which take no default and may be repeated).
 - `set switch` / `let switch` — mutually exclusive groups; flag-style or
   value-taking args.
-- `def name: ...` — custom types: `enum`, `range`, regex, `files`, `folder`,
-  `git`, `path`.
+- `def name: ...` — custom types: `enum`, `range`, regex, `list <type>`.
 - `help` — help flag directive (`help`, `help -`, custom flag, optional variable).
 - `pin` / `unpin` — cascade options/switches/help to descendants, or stop the
   cascade.

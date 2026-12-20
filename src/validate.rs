@@ -38,10 +38,7 @@ pub fn validate(type_def: &TypeDef, value: &str) -> Result<Option<String>, TypeE
             if type_def.args.iter().any(|allowed| *allowed == value) {
                 Ok(None)
             } else {
-                Err(TypeError::Invalid(format!(
-                    "expected one of: {}",
-                    type_def.args.join(", ")
-                )))
+                Err(TypeError::Invalid(enum_message(&type_def.args)))
             }
         }
         TypeKind::Range => {
@@ -69,7 +66,25 @@ pub fn validate(type_def: &TypeDef, value: &str) -> Result<Option<String>, TypeE
 
             Ok(Some(caps.expand(template)))
         }
+        TypeKind::List => Err(TypeError::Invalid(
+            "list types cannot be used as positional arguments".to_string(),
+        )),
     }
+}
+
+const ENUM_DISPLAY_LIMIT: usize = 5;
+
+fn enum_message(values: &[&str]) -> String {
+    let shown = values.len().min(ENUM_DISPLAY_LIMIT);
+    let mut message = format!("expected one of: {}", values[..shown].join(", "));
+    let remaining = values.len() - shown;
+
+    if remaining > 0 {
+        let noun = if remaining == 1 { "item" } else { "items" };
+        message.push_str(&format!(" ... {remaining} {noun} more"));
+    }
+
+    message
 }
 
 fn parse_i64(value: Option<&&str>, what: &str) -> Result<i64, TypeError> {
@@ -89,6 +104,7 @@ mod tests {
             kind,
             args: args.to_vec(),
             descs: Vec::new(),
+            element: None,
         }
     }
 
@@ -98,6 +114,27 @@ mod tests {
 
         assert_eq!(validate(&t, "png"), Ok(None));
         assert!(validate(&t, "gif").is_err());
+    }
+
+    #[test]
+    fn enum_error_limits_display() {
+        let five = ty(TypeKind::Enum, &["a", "b", "c", "d", "e"]);
+        assert_eq!(
+            validate(&five, "z").unwrap_err().to_string(),
+            "expected one of: a, b, c, d, e"
+        );
+
+        let six = ty(TypeKind::Enum, &["a", "b", "c", "d", "e", "f"]);
+        assert_eq!(
+            validate(&six, "z").unwrap_err().to_string(),
+            "expected one of: a, b, c, d, e ... 1 item more"
+        );
+
+        let seven = ty(TypeKind::Enum, &["a", "b", "c", "d", "e", "f", "g"]);
+        assert_eq!(
+            validate(&seven, "z").unwrap_err().to_string(),
+            "expected one of: a, b, c, d, e ... 2 items more"
+        );
     }
 
     #[test]

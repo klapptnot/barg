@@ -6,7 +6,7 @@ use std::error::Error;
 use std::fmt;
 
 use crate::command::{
-    Command, Parameter, Scope, SwitchArg, SwitchGroup, TypeDef, TypeId, ValueType,
+    Command, Parameter, Scope, SwitchArg, SwitchGroup, TypeDef, TypeId, TypeKind, ValueType,
 };
 use crate::emitter::Value;
 
@@ -43,6 +43,9 @@ pub enum HydrateError {
         value: String,
         detail: String,
     },
+    Shape {
+        message: String,
+    },
 }
 
 impl fmt::Display for HydrateError {
@@ -73,6 +76,7 @@ impl fmt::Display for HydrateError {
                 value,
                 detail,
             } => write!(f, "invalid value '{value}' for '{option}': {detail}"),
+            HydrateError::Shape { message } => write!(f, "{message}"),
         }
     }
 }
@@ -89,25 +93,46 @@ pub fn hydrate(
         None => (argv, &argv[..0]),
     };
 
-    let mut result = BTreeMap::new();
-    let mut used = vec![false; argv.len()];
-
     let chain = resolve_subcommands(command, argv);
-
     let mut types: HashMap<TypeId, TypeDef<'_>> = command.types.clone();
-
     let mut pinned_options: Vec<&Parameter<'_>> = Vec::new();
     let mut pinned_switches: Vec<&SwitchGroup<'_>> = Vec::new();
     let mut scope = command.scope(&pinned_options, &pinned_switches);
 
-    for (index, subcommand) in &chain {
-        used[*index] = true;
+    for (_, subcommand) in &chain {
         for (id, type_def) in &subcommand.types {
             types.insert(*id, type_def.clone());
         }
         pinned_options = scope.pinned_options.clone();
         pinned_switches = scope.pinned_switches.clone();
         scope = subcommand.scope(&pinned_options, &pinned_switches);
+    }
+
+    // Expand joined short flags (`-fdi` -> `-f -d -i`, `-v4` -> `-v=4`).
+    let expanded = expand_short_bundles(argv, &scope);
+    let argv = expanded.as_slice();
+
+    // Re-resolve the chain on the expanded argv so indices stay valid.
+    let chain = resolve_subcommands(command, argv);
+    types = command.types.clone();
+    pinned_options = Vec::new();
+    pinned_switches = Vec::new();
+    scope = command.scope(&pinned_options, &pinned_switches);
+
+    for (_, subcommand) in &chain {
+        for (id, type_def) in &subcommand.types {
+            types.insert(*id, type_def.clone());
+        }
+        pinned_options = scope.pinned_options.clone();
+        pinned_switches = scope.pinned_switches.clone();
+        scope = subcommand.scope(&pinned_options, &pinned_switches);
+    }
+
+    let mut result = BTreeMap::new();
+    let mut used = vec![false; argv.len()];
+
+    for (index, _) in &chain {
+        used[*index] = true;
     }
 
     hydrate_options(&scope, &types, argv, &mut result, &mut used)?;
@@ -118,24 +143,15 @@ pub fn hydrate(
     }
     result.insert("BARG_COMMAND".to_string(), Value::Array(path));
 
-    if let Some(spare_var) = command.meta.as_ref().and_then(|meta| meta.spare_args_var) {
-        let spare: Vec<String> = argv
-            .iter()
-            .enumerate()
-            .filter(|(index, arg)| !used[*index] && !arg.starts_with('-'))
-            .map(|(_, arg)| arg.clone())
-            .chain(tail.iter().cloned())
-            .collect();
+    let current = chain.last().map(|(_, cmd)| *cmd).unwrap_or(command);
 
-        result.insert(
-            format!("{spare_var}_COUNT"),
-            Value::Scalar(spare.len().to_string()),
-        );
-
-        if !spare.is_empty() {
-            result.insert(spare_var.to_string(), Value::Array(spare));
-        }
-    }
+    let spare: Vec<String> = argv
+        .iter()
+        .enumerate()
+        .filter(|(index, arg)| !used[*index] && !arg.starts_with('-'))
+        .map(|(_, arg)| arg.clone())
+        .chain(tail.iter().cloned())
+        .collect();
 
     let valid_flags = valid_flags(&scope);
 
@@ -148,7 +164,175 @@ pub fn hydrate(
         }
     }
 
+    validate_shape(&current.shape, &types, &spare)?;
+
+    let spare_var = current
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.spare_args_var)
+        .or_else(|| command.meta.as_ref().and_then(|meta| meta.spare_args_var))
+        .unwrap_or("BARG_SPARE");
+
+    result.insert(
+        format!("{spare_var}_COUNT"),
+        Value::Scalar(spare.len().to_string()),
+    );
+    result.insert(spare_var.to_string(), Value::Array(spare));
+
     Ok(result)
+}
+
+enum ShortKind {
+    Flag,
+    Value,
+}
+
+fn short_kind(scope: &Scope<'_>, ch: char) -> Option<ShortKind> {
+    for param in &scope.options {
+        if param.short == Some(ch) {
+            return Some(if param.r#type == Some(ValueType::Flag) {
+                ShortKind::Flag
+            } else {
+                ShortKind::Value
+            });
+        }
+    }
+
+    for group in &scope.switches {
+        for arg in &group.args {
+            if arg.short == Some(ch) {
+                return Some(if arg.r#type.is_some() {
+                    ShortKind::Value
+                } else {
+                    ShortKind::Flag
+                });
+            }
+        }
+    }
+
+    None
+}
+
+fn expand_short_bundles(argv: &[String], scope: &Scope<'_>) -> Vec<String> {
+    let mut out = Vec::with_capacity(argv.len());
+
+    for arg in argv {
+        if !arg.starts_with('-') || arg.starts_with("--") || arg == "-" || arg.contains('=') {
+            out.push(arg.clone());
+            continue;
+        }
+
+        let chars: Vec<char> = arg[1..].chars().collect();
+        if chars.len() <= 1 {
+            out.push(arg.clone());
+            continue;
+        }
+
+        let mut index = 0;
+        while index < chars.len() {
+            let ch = chars[index];
+            match short_kind(scope, ch) {
+                Some(ShortKind::Flag) => {
+                    out.push(format!("-{ch}"));
+                    index += 1;
+                }
+                Some(ShortKind::Value) => {
+                    let rest: String = chars[index + 1..].iter().collect();
+                    if rest.is_empty() {
+                        out.push(format!("-{ch}"));
+                    } else {
+                        out.push(format!("-{ch}={rest}"));
+                    }
+                    index = chars.len();
+                }
+                None => {
+                    out.push(format!("-{ch}"));
+                    index += 1;
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn validate_shape(
+    shape: &crate::command::ParamShape<'_>,
+    types: &HashMap<TypeId, TypeDef<'_>>,
+    positionals: &[String],
+) -> Result<(), HydrateError> {
+    if !shape.declared {
+        return Ok(());
+    }
+
+    let fixed = shape.fixed.as_deref().unwrap_or(&[]);
+    let fixed_len = fixed.len();
+
+    if positionals.len() < fixed_len {
+        return Err(HydrateError::Shape {
+            message: format!(
+                "expected at least {fixed_len} positional argument(s), got {}",
+                positionals.len()
+            ),
+        });
+    }
+
+    if shape.variaditic.is_none() && positionals.len() > fixed_len {
+        return Err(HydrateError::Shape {
+            message: format!(
+                "expected exactly {fixed_len} positional argument(s), got {}",
+                positionals.len()
+            ),
+        });
+    }
+
+    for (index, (type_name, value)) in fixed.iter().zip(positionals.iter()).enumerate() {
+        validate_positional(types, type_name, value, index)?;
+    }
+
+    if let Some(variadic_type) = shape.variaditic {
+        for (offset, value) in positionals[fixed_len..].iter().enumerate() {
+            validate_positional(types, variadic_type, value, fixed_len + offset)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_positional(
+    types: &HashMap<TypeId, TypeDef<'_>>,
+    type_name: &str,
+    value: &str,
+    index: usize,
+) -> Result<(), HydrateError> {
+    match type_name {
+        "str" => Ok(()),
+        "int" | "pid" => {
+            value.parse::<i64>().map_err(|_| HydrateError::Shape {
+                message: format!(
+                    "positional {}: expected an integer, got '{value}'",
+                    index + 1
+                ),
+            })?;
+            Ok(())
+        }
+        "num" => {
+            value.parse::<f64>().map_err(|_| HydrateError::Shape {
+                message: format!("positional {}: expected a number, got '{value}'", index + 1),
+            })?;
+            Ok(())
+        }
+        "flag" => Ok(()),
+        custom => {
+            let Some(type_def) = types.values().find(|type_def| type_def.name == custom) else {
+                return Err(HydrateError::UnknownType(custom.to_string()));
+            };
+            crate::validate::validate(type_def, value).map_err(|error| HydrateError::Shape {
+                message: format!("positional {}: {error}", index + 1),
+            })?;
+            Ok(())
+        }
+    }
 }
 
 fn valid_flags(scope: &Scope<'_>) -> Vec<String> {
@@ -193,13 +377,36 @@ fn switch_arg_signature(arg: &SwitchArg<'_>, types: &HashMap<TypeId, TypeDef<'_>
     crate::help::option_signature(arg.short, arg.long, &type_name)
 }
 
-fn type_name(param: &Parameter<'_>, types: &HashMap<TypeId, TypeDef<'_>>) -> String {
-    match param.r#type {
+fn list_element(
+    types: &HashMap<TypeId, TypeDef<'_>>,
+    value_type: Option<ValueType>,
+) -> Option<ValueType> {
+    match value_type {
         Some(ValueType::Custom(id)) => types
+            .get(&id)
+            .filter(|type_def| type_def.kind == TypeKind::List)
+            .and_then(|type_def| type_def.element),
+        _ => None,
+    }
+}
+
+fn value_type_name(value_type: ValueType, types: &HashMap<TypeId, TypeDef<'_>>) -> String {
+    match value_type {
+        ValueType::Custom(id) => types
             .get(&id)
             .map(|type_def| type_def.name.to_string())
             .unwrap_or_else(|| "custom".to_string()),
-        Some(value_type) => value_type.as_str().to_string(),
+        value_type => value_type.as_str().to_string(),
+    }
+}
+
+fn type_name(param: &Parameter<'_>, types: &HashMap<TypeId, TypeDef<'_>>) -> String {
+    if let Some(element) = list_element(types, param.r#type) {
+        return format!("{}...", value_type_name(element, types));
+    }
+
+    match param.r#type {
+        Some(value_type) => value_type_name(value_type, types),
         None => "value".to_string(),
     }
 }
@@ -213,6 +420,53 @@ fn hydrate_options(
 ) -> Result<(), HydrateError> {
     for param in scope.options.iter().copied() {
         let label = param.label.unwrap_or("?");
+
+        if let Some(element) = list_element(types, param.r#type) {
+            let mut values = Vec::new();
+            let mut found = false;
+
+            for matched in find_all_flags(argv, param.short, param.long) {
+                found = true;
+                let (index, inline) = match matched {
+                    FlagMatch::Bare(index) => (index, None),
+                    FlagMatch::Inline(index, value) => (index, Some(value)),
+                };
+                used[index] = true;
+
+                let raw = match inline {
+                    Some(value) => value,
+                    None => {
+                        let value_index = next_value_index(argv, index);
+                        if let Some(value_index) = value_index {
+                            used[value_index] = true;
+                        }
+                        value_index
+                            .map(|value_index| argv[value_index].clone())
+                            .ok_or_else(|| HydrateError::MissingValue {
+                                option: option_signature(param, types),
+                            })?
+                    }
+                };
+
+                let value = validate_typed_value(
+                    types,
+                    Some(element),
+                    option_signature(param, types),
+                    raw,
+                )?;
+                values.push(value);
+            }
+
+            if !found && param.required {
+                return Err(HydrateError::MissingRequired {
+                    option: option_signature(param, types),
+                    detail: None,
+                });
+            }
+
+            result.insert(label.to_string(), Value::Array(values));
+            continue;
+        }
 
         match find_flag(argv, param.short, param.long) {
             Some(FlagMatch::Bare(index)) => {
@@ -436,6 +690,38 @@ fn find_flag(argv: &[String], short: Option<char>, long: Option<&str>) -> Option
     }
 
     None
+}
+
+fn find_all_flags(argv: &[String], short: Option<char>, long: Option<&str>) -> Vec<FlagMatch> {
+    let short = short.map(|short| format!("-{short}"));
+    let long = long.map(|long| format!("--{long}"));
+    let mut matches = Vec::new();
+
+    for (index, arg) in argv.iter().enumerate() {
+        if let Some(long) = &long {
+            if arg == long {
+                matches.push(FlagMatch::Bare(index));
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix(&format!("{long}=")) {
+                matches.push(FlagMatch::Inline(index, value.to_string()));
+                continue;
+            }
+        }
+
+        if let Some(short) = &short {
+            if arg == short {
+                matches.push(FlagMatch::Bare(index));
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix(&format!("{short}=")) {
+                matches.push(FlagMatch::Inline(index, value.to_string()));
+                continue;
+            }
+        }
+    }
+
+    matches
 }
 
 fn next_value_index(argv: &[String], index: usize) -> Option<usize> {
@@ -722,6 +1008,170 @@ mod tests {
                     suggestion: None,
                 })
             );
+        });
+    }
+
+    #[test]
+    fn hydrates_repeated_list_option() {
+        let spec = r#"{
+            meta { name: "demo" }
+            def coord: "(-?\d+)x(-?\d+)" -> "({1}, {2})"
+            def coords: list coord
+            let c/coords :coords => COORDINATES "Coordinates"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let argv = vec![
+                "-c".to_string(),
+                "2x32".to_string(),
+                "-c".to_string(),
+                "43x57".to_string(),
+            ];
+            let result = hydrate(command, &argv).unwrap();
+
+            assert_eq!(
+                result.get("COORDINATES"),
+                Some(&Value::Array(vec![
+                    "(2, 32)".to_string(),
+                    "(43, 57)".to_string(),
+                ]))
+            );
+        });
+    }
+
+    #[test]
+    fn list_option_absent_is_empty() {
+        let spec = r#"{
+            meta { name: "demo" }
+            def tags: list str
+            let t/tag :tags => TAGS "Tags"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let result = hydrate(command, &[]).unwrap();
+            assert_eq!(result.get("TAGS"), Some(&Value::Array(Vec::new())));
+        });
+    }
+
+    #[test]
+    fn required_list_option_missing() {
+        let spec = r#"{
+            meta { name: "demo" }
+            def coord: "(-?\d+)x(-?\d+)" -> "({1}, {2})"
+            def coords: list coord
+            set c/coords :coords => COORDINATES "Coordinates"
+        }"#;
+
+        with_parsed(spec, |command| {
+            assert_eq!(
+                hydrate(command, &[]),
+                Err(HydrateError::MissingRequired {
+                    option: "-c, --coords <coord...>".to_string(),
+                    detail: None,
+                })
+            );
+        });
+    }
+
+    #[test]
+    fn list_option_joint_forms() {
+        let spec = r#"{
+            meta { name: "demo" }
+            def tags: list str
+            let j/json :flag => JSON "JSON"
+            let s/tag :tags => TAGS "Tags"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let argv = vec![
+                "-jsNapp".to_string(),
+                "-s=foo".to_string(),
+                "--tag=bar".to_string(),
+            ];
+            let result = hydrate(command, &argv).unwrap();
+
+            assert_eq!(
+                result.get("TAGS"),
+                Some(&Value::Array(vec![
+                    "Napp".to_string(),
+                    "foo".to_string(),
+                    "bar".to_string(),
+                ]))
+            );
+            assert_eq!(result.get("JSON"), Some(&Value::Scalar("true".to_string())));
+        });
+    }
+
+    #[test]
+    fn list_option_validates_each_element() {
+        let spec = r#"{
+            meta { name: "demo" }
+            def quality: range 70..100
+            def qualities: list quality
+            let q/quality :qualities => QUALITIES "Qualities"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let argv = vec![
+                "-q".to_string(),
+                "80".to_string(),
+                "-q".to_string(),
+                "200".to_string(),
+            ];
+            assert_eq!(
+                hydrate(command, &argv),
+                Err(HydrateError::Type {
+                    option: "-q, --quality <quality...>".to_string(),
+                    value: "200".to_string(),
+                    detail: "expected a value in 70..100".to_string(),
+                })
+            );
+        });
+    }
+
+    #[test]
+    fn list_option_enum_element() {
+        let spec = r#"{
+            meta { name: "demo" }
+            def color: enum ["red", "green", "blue"]
+            def colors: list color
+            let C/colors :colors => COLORS "Colors"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let argv = vec![
+                "-C".to_string(),
+                "red".to_string(),
+                "-C".to_string(),
+                "blue".to_string(),
+            ];
+            let result = hydrate(command, &argv).unwrap();
+            assert_eq!(
+                result.get("COLORS"),
+                Some(&Value::Array(vec!["red".to_string(), "blue".to_string()]))
+            );
+
+            let argv = vec!["-C".to_string(), "pink".to_string()];
+            assert!(matches!(
+                hydrate(command, &argv),
+                Err(HydrateError::Type { .. })
+            ));
+        });
+    }
+
+    #[test]
+    fn repeated_non_list_flag_still_fails() {
+        let spec = r#"{
+            meta { name: "demo" }
+            let f/force :flag => FORCE "Force"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let argv = vec!["-f".to_string(), "-f".to_string()];
+            assert!(matches!(
+                hydrate(command, &argv),
+                Err(HydrateError::UnknownFlag { .. })
+            ));
         });
     }
 }

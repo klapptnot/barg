@@ -214,7 +214,7 @@ pub fn complete(root: &HelpSpec, args: &[String]) -> Vec<Completion> {
     });
 
     for option in options {
-        if is_used(args, option.short, option.long.as_deref()) {
+        if !option.list && is_used(args, option.short, option.long.as_deref()) {
             continue;
         }
         if option.required {
@@ -729,6 +729,7 @@ mod tests {
             default: None,
             desc: Some(format!("{long} description")),
             value_completion,
+            list: false,
         }
     }
 
@@ -1182,6 +1183,47 @@ mod tests {
             let values: Vec<&str> = completions.iter().map(|c| c.value.as_str()).collect();
 
             assert_eq!(values, vec!["--add", "--force", "--help", "-a", "-f", "-h"]);
+        });
+    }
+
+    #[test]
+    fn completes_list_enum_elements() {
+        let spec = r#"{
+            meta { name: "demo" }
+            def color: enum ["red", "green", "blue"]
+            def colors: list color
+            let C/colors :colors => COLORS "Colors"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let help_spec = HelpSpec::from_command(command);
+            let args = vec!["-C".to_string(), String::new()];
+            let completions = complete(&help_spec, &args);
+
+            assert_eq!(completions.len(), 3);
+            assert_eq!(completions[0].value, "red");
+            assert_eq!(completions[1].value, "green");
+            assert_eq!(completions[2].value, "blue");
+        });
+    }
+
+    #[test]
+    fn keeps_list_flag_after_use() {
+        let spec = r#"{
+            meta { name: "demo" }
+            def color: enum ["red", "green", "blue"]
+            def colors: list color
+            let C/colors :colors => COLORS "Colors"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let help_spec = HelpSpec::from_command(command);
+            let args = vec!["-C".to_string(), "red".to_string(), String::new()];
+            let completions = complete(&help_spec, &args);
+            let values: Vec<&str> = completions.iter().map(|c| c.value.as_str()).collect();
+
+            assert!(values.contains(&"--colors"));
+            assert!(values.contains(&"-C"));
         });
     }
 }

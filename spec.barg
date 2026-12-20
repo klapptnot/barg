@@ -10,10 +10,12 @@
     epilog: "{acc}Examples{r}:\n  {cmd}forge{r} build --profile release --name app\n  {cmd}forge{r} deploy --provider github --token $TOKEN\n  {cmd}forge{r} inspect list"
   }
 
-  # Custom types: regex, enum, range
+  # Custom types: regex, enum, range, list
   def size: "(\d+)x(\d+)" -> "({1}, {2})"
   def format: enum ["jpeg", "png", "webp"]
   def quality: range 70..100
+  def coord: "(-?\d+)x(-?\d+)" -> "({1}, {2})"
+  def coords: list coord
 
   # Help directive: custom flag and text (no ident -> prints help and exits)
   help h/help "Show this help message and exit"
@@ -57,6 +59,7 @@
     let s/size :size "1920x1080" => BUILD_SIZE "Target resolution"
     let f/format :format "png" => BUILD_FORMAT "Output format"
     let Q/quality :quality "80" => BUILD_QUALITY "Output quality"
+    let c/coords :coords => COORDINATES "Coordinates to send negi-flavored jelly gum :3"
 
     command "clean" {
       meta {
@@ -126,7 +129,7 @@
       }
 
       # Fixed-only shape
-      shape: str!
+      shape: str
 
       let a/all :flag => SHOW_ALL "Show everything"
     }

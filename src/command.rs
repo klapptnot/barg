@@ -21,7 +21,6 @@ pub struct Command<'a> {
     pub help: Option<HelpBinding<'a>>,
     /// Whether the `help` directive cascades to descendants (`pin help`).
     pub help_pinned: bool,
-    pub line: usize,
 }
 
 #[derive(Debug)]
@@ -120,6 +119,7 @@ pub enum TypeKind {
     Enum,
     Range,
     Regex,
+    List,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -129,6 +129,8 @@ pub struct TypeDef<'a> {
     pub args: Vec<&'a str>,
     /// Optional per-value descriptions (same length as `args` for enums).
     pub descs: Vec<Option<&'a str>>,
+    /// For `TypeKind::List`, the element type.
+    pub element: Option<ValueType>,
 }
 
 /// The `help` directive for a scope.
@@ -177,22 +179,22 @@ impl<'a> Command<'a> {
             unpins: Vec::new(),
             help: None,
             help_pinned: false,
-            line: 1,
         }
     }
 
     pub fn parse(self, parser: &'a Parser) -> Result<Self, Box<dyn Error>> {
-        self.parse_with_types(parser, &HashMap::new(), 0)
+        self.parse_with_types(parser, &HashMap::new(), &HashMap::new(), 0)
     }
 
     fn parse_with_types(
         mut self,
         parser: &'a Parser,
         inherited_types: &HashMap<&'a str, TypeId>,
+        inherited_type_defs: &HashMap<TypeId, TypeDef<'a>>,
         depth: usize,
     ) -> Result<Self, Box<dyn Error>> {
         let mut known_types = inherited_types.clone();
-        self.line = parser.line();
+        let mut all_types = inherited_type_defs.clone();
         parser.expect('{')?;
 
         loop {
@@ -219,6 +221,7 @@ impl<'a> Command<'a> {
                     let sub = Command::new(Some(name)).parse_with_types(
                         parser,
                         &known_types,
+                        &all_types,
                         depth + 1,
                     )?;
                     if self.commands.contains_key(name) {
@@ -249,7 +252,7 @@ impl<'a> Command<'a> {
                 }
                 "def" => {
                     parser.expect_whitespace()?;
-                    let (name, ntype) = parse_type(parser)?;
+                    let (name, ntype) = parse_type(parser, &known_types, &all_types)?;
 
                     if self.type_names.contains_key(name) {
                         return parser.fail_with_help(
@@ -266,12 +269,15 @@ impl<'a> Command<'a> {
                     };
                     let id = TypeId(id);
                     self.type_names.insert(name, id);
-                    self.types.insert(id, ntype);
+                    self.types.insert(id, ntype.clone());
+                    all_types.insert(id, ntype);
                     known_types.insert(name, id);
                 }
                 "let" | "set" => {
                     let is_req = word.starts_with("s");
-                    self.insert_declaration(parser, is_req, false, &known_types)?;
+                    let declaration =
+                        parse_declaration(parser, is_req, false, &known_types, &all_types)?;
+                    self.insert_declaration(parser, declaration)?;
                 }
                 "help" => {
                     self.parse_help(parser, false)?;
@@ -279,8 +285,16 @@ impl<'a> Command<'a> {
                 "pin" => {
                     let kind = parser.next_token(64)?;
                     match kind {
-                        "let" => self.insert_declaration(parser, false, true, &known_types)?,
-                        "set" => self.insert_declaration(parser, true, true, &known_types)?,
+                        "let" => {
+                            let declaration =
+                                parse_declaration(parser, false, true, &known_types, &all_types)?;
+                            self.insert_declaration(parser, declaration)?;
+                        }
+                        "set" => {
+                            let declaration =
+                                parse_declaration(parser, true, true, &known_types, &all_types)?;
+                            self.insert_declaration(parser, declaration)?;
+                        }
                         "help" => self.parse_help(parser, true)?,
                         _ => {
                             return parser.fail_with_help(
@@ -400,15 +414,12 @@ impl<'a> Command<'a> {
     fn insert_declaration(
         &mut self,
         parser: &'a Parser,
-        is_req: bool,
-        pinned: bool,
-        known_types: &HashMap<&'a str, TypeId>,
+        declaration: Declaration<'a>,
     ) -> Result<(), Box<dyn Error>> {
-        match parse_declaration(parser, is_req, pinned, known_types)? {
+        match declaration {
             Declaration::Param(param) => {
-                if pinned && param.required {
+                if param.pinned && param.required {
                     return Err(Box::new(ScopeError {
-                        kind: "Invalid pin",
                         source: parser.source_name().to_string(),
                         line: param.line,
                         message: "`pin set` is not allowed: required options in every subcommand are usually a mistake".to_string(),
@@ -419,7 +430,6 @@ impl<'a> Command<'a> {
                 let label = param.label.unwrap();
                 if let Some(existing) = self.options.get(label) {
                     return Err(Box::new(ScopeError {
-                        kind: "Duplicate output variable",
                         source: parser.source_name().to_string(),
                         line: param.line,
                         message: format!(
@@ -432,9 +442,8 @@ impl<'a> Command<'a> {
                 self.options.insert(label, param);
             }
             Declaration::Switch(switch) => {
-                if pinned && switch.required {
+                if switch.pinned && switch.required {
                     return Err(Box::new(ScopeError {
-                        kind: "Invalid pin",
                         source: parser.source_name().to_string(),
                         line: switch.line,
                         message: "`pin set switch` is not allowed: required options in every subcommand are usually a mistake".to_string(),
@@ -445,7 +454,6 @@ impl<'a> Command<'a> {
                 let label = switch.label.unwrap();
                 if let Some(existing) = self.switch.get(label) {
                     return Err(Box::new(ScopeError {
-                        kind: "Duplicate output variable",
                         source: parser.source_name().to_string(),
                         line: switch.line,
                         message: format!(
@@ -473,18 +481,19 @@ fn parse_declaration<'a>(
     is_req: bool,
     pinned: bool,
     known_types: &HashMap<&'a str, TypeId>,
+    types: &HashMap<TypeId, TypeDef<'a>>,
 ) -> Result<Declaration<'a>, Box<dyn Error>> {
     let kind = parser.next_word_until(64, false)?;
 
     if kind == "switch" {
         parser.expect_whitespace()?;
 
-        let mut switch = SwitchGroup::new(is_req).parse(parser, known_types)?;
+        let mut switch = SwitchGroup::new(is_req).parse(parser, known_types, types)?;
         switch.pinned = pinned;
         Ok(Declaration::Switch(switch))
     } else {
         parser.stage_set(kind);
-        let mut param = Parameter::new(is_req).parse(parser, known_types)?;
+        let mut param = Parameter::new(is_req).parse(parser, known_types, types)?;
         param.pinned = pinned;
         Ok(Declaration::Param(param))
     }
@@ -508,8 +517,6 @@ pub struct Scope<'a> {
 
 #[derive(Debug)]
 pub struct ScopeError {
-    /// Short category shown in the diagnostic header.
-    pub kind: &'static str,
     pub source: String,
     pub line: usize,
     pub message: String,
@@ -630,7 +637,6 @@ impl<'a> Command<'a> {
 
             if !found {
                 errors.push(ScopeError {
-                    kind: "Invalid unpin",
                     source: source.to_string(),
                     line: *line,
                     message: format!(
@@ -667,7 +673,6 @@ impl<'a> Command<'a> {
 
             if group.value_label.is_none() && group.args.iter().any(|arg| arg.r#type.is_some()) {
                 errors.push(ScopeError {
-                    kind: "Invalid switch",
                     source: source.to_string(),
                     line: group.line,
                     message: format!(
@@ -703,7 +708,6 @@ impl<'a> Command<'a> {
                         && Some(short) == b.short
                     {
                         errors.push(ScopeError {
-                            kind: "Duplicate option",
                             source: source.to_string(),
                             line: a.line,
                             message: format!(
@@ -720,7 +724,6 @@ impl<'a> Command<'a> {
                         && Some(long) == b.long
                     {
                         errors.push(ScopeError {
-                            kind: "Duplicate option",
                             source: source.to_string(),
                             line: a.line,
                             message: format!(
@@ -752,7 +755,6 @@ impl<'a> Command<'a> {
 
                 if let Some(collision) = collision {
                     errors.push(ScopeError {
-                        kind: "Conflicting option",
                         source: source.to_string(),
                         line: own.line,
                         message: format!(
@@ -822,7 +824,6 @@ impl<'a> Command<'a> {
                 if a.inherited || b.inherited {
                     let (own, pinned) = if a.inherited { (b, a) } else { (a, b) };
                     errors.push(ScopeError {
-                        kind: "Conflicting option",
                         source: source.to_string(),
                         line: own.line,
                         message: format!(
@@ -836,7 +837,6 @@ impl<'a> Command<'a> {
                     });
                 } else {
                     errors.push(ScopeError {
-                        kind: "Duplicate output variable",
                         source: source.to_string(),
                         line: a.line,
                         message: format!(
@@ -911,7 +911,14 @@ impl<'a> Metablock<'a> {
                     self.epilog = Some(parser.expect_string()?);
                 }
                 "spare_args_var" => {
-                    self.spare_args_var = Some(parser.expect_string()?);
+                    let value = parser.expect_string()?;
+                    if value.is_empty() {
+                        return parser.fail_with_help(
+                            "`spare_args_var` cannot be empty",
+                            "give it a variable name, e.g. `spare_args_var: \"REST\"`",
+                        );
+                    }
+                    self.spare_args_var = Some(value);
                 }
                 _ => {
                     return parser.fail_with_help(
@@ -938,6 +945,7 @@ impl<'a> Parameter<'a> {
         mut self,
         parser: &'a Parser,
         known_types: &HashMap<&'a str, TypeId>,
+        types: &HashMap<TypeId, TypeDef<'a>>,
     ) -> Result<Self, Box<dyn Error>> {
         self.line = parser.line();
 
@@ -968,8 +976,21 @@ impl<'a> Parameter<'a> {
             );
         }
 
+        let is_list = matches!(self.r#type, Some(ValueType::Custom(id))
+            if types.get(&id).is_some_and(|type_def| type_def.kind == TypeKind::List));
+
         if !self.required && self.r#type != Some(ValueType::Flag) {
-            self.def = Some(parser.expect_string()?);
+            if is_list {
+                let next = parser.peek_char()?;
+                if next == '\'' || next == '"' {
+                    return parser.fail_with_help(
+                        "list types take no default",
+                        "remove the default value; list options are empty unless passed",
+                    );
+                }
+            } else {
+                self.def = Some(parser.expect_string()?);
+            }
         }
 
         parser.expect('=')?;
@@ -994,35 +1015,96 @@ impl<'a> ParamShape<'a> {
     pub fn parse(&mut self, parser: &'a Parser) -> Result<(), Box<dyn Error>> {
         self.declared = true;
         let mut fixed_args = Vec::new();
+        let mut saw_type = false;
 
         loop {
-            let word = parser.next_token(16)?;
-            let delim = parser.take_delim().expect(PARSER_EXPECT);
+            let word = parser.next_token_line(16)?;
+            let delim = parser.peek_delim();
 
-            if delim == '*' {
-                let word = parser.next_token(16)?;
-                self.variaditic = Some(word);
-
-                if !fixed_args.is_empty() {
-                    self.fixed = Some(fixed_args)
-                };
-
-                return Ok(());
+            if word.is_empty() {
+                match delim {
+                    Some('*') => {
+                        parser.take_delim();
+                        let variadic = parser.next_token_line(16)?;
+                        if variadic.is_empty() {
+                            return parser.fail_with_help(
+                                "expected a type after `*` in shape",
+                                "use `*<type>`, e.g. `shape: *str`",
+                            );
+                        }
+                        let after = parser.peek_delim();
+                        if !matches!(
+                            after,
+                            Some(' ')
+                                | Some('\t')
+                                | Some('\n')
+                                | Some('\r')
+                                | Some('#')
+                                | Some('}')
+                                | None
+                        ) {
+                            return parser.fail_with_help(
+                                format!(
+                                    "unexpected `{}` after variadic type in shape",
+                                    after.unwrap()
+                                ),
+                                "the variadic type must be last in the shape",
+                            );
+                        }
+                        self.variaditic = Some(variadic);
+                        if !fixed_args.is_empty() {
+                            self.fixed = Some(fixed_args);
+                        }
+                        return Ok(());
+                    }
+                    Some('\n') | Some('\r') | Some('#') | Some('}') | None => {
+                        if !saw_type {
+                            return parser.fail_with_help(
+                                "expected at least one type after `shape:`",
+                                "add a type, e.g. `shape: str`",
+                            );
+                        }
+                        break;
+                    }
+                    Some(other) => {
+                        return parser.fail_with_help(
+                            format!("unexpected `{other}` in shape"),
+                            "expected a type name",
+                        );
+                    }
+                }
             }
 
-            if delim == '!' {
-                if !word.is_empty() {
+            saw_type = true;
+            match delim {
+                Some('*') => {
+                    return parser.fail_with_help(
+                        "unexpected `*` after type in shape",
+                        "write the variadic type as `*<type>`",
+                    );
+                }
+                Some('\n') | Some('\r') | Some('#') | Some('}') | None => {
+                    fixed_args.push(word);
+                    break;
+                }
+                Some(' ') | Some('\t') => {
+                    parser.take_delim();
                     fixed_args.push(word);
                 }
-
-                self.fixed = Some(fixed_args);
-                self.variaditic = None;
-                return Ok(());
+                Some(other) => {
+                    return parser.fail_with_help(
+                        format!("unexpected `{other}` in shape"),
+                        "expected whitespace between types",
+                    );
+                }
             }
-
-            parser.expect_whitespace()?;
-            fixed_args.push(word);
         }
+
+        if !fixed_args.is_empty() {
+            self.fixed = Some(fixed_args);
+        }
+        self.variaditic = None;
+        Ok(())
     }
 }
 
@@ -1044,6 +1126,7 @@ impl<'a> SwitchGroup<'a> {
         mut self,
         parser: &'a Parser<'_>,
         known_types: &HashMap<&'a str, TypeId>,
+        types: &HashMap<TypeId, TypeDef<'a>>,
     ) -> Result<Self, Box<dyn Error>> {
         self.line = parser.line();
 
@@ -1091,7 +1174,7 @@ impl<'a> SwitchGroup<'a> {
             } else {
                 // `flag :type ["default"] "desc"`.
                 let type_word = parser.next_token(16)?;
-                arg.r#type = Some(match map_value_type(type_word) {
+                let value_type = match map_value_type(type_word) {
                     Ok(value_type) => value_type,
                     Err(_) => {
                         let Some(id) = known_types.get(type_word) else {
@@ -1102,7 +1185,18 @@ impl<'a> SwitchGroup<'a> {
                         };
                         ValueType::Custom(*id)
                     }
-                });
+                };
+                if let ValueType::Custom(id) = value_type
+                    && types
+                        .get(&id)
+                        .is_some_and(|type_def| type_def.kind == TypeKind::List)
+                {
+                    return parser.fail_with_help(
+                        "list types are not allowed in switch arguments",
+                        "use a scalar type for switch arguments",
+                    );
+                }
+                arg.r#type = Some(value_type);
 
                 if self.required {
                     arg.desc = Some(parser.expect_string()?);
@@ -1125,98 +1219,173 @@ impl<'a> SwitchGroup<'a> {
     }
 }
 
-pub fn parse_type<'a>(parser: &'a Parser) -> Result<(&'a str, TypeDef<'a>), Box<dyn Error>> {
-    parser.expect_whitespace()?;
+pub fn parse_type<'a>(
+    parser: &'a Parser,
+    known_types: &HashMap<&'a str, TypeId>,
+    types: &HashMap<TypeId, TypeDef<'a>>,
+) -> Result<(&'a str, TypeDef<'a>), Box<dyn Error>> {
+    let name = parser.next_token_line(64)?;
+    if name.is_empty() {
+        return parser.fail_with_help(
+            "expected a type name after `def`",
+            "use `def <name>: <type>`",
+        );
+    }
+    parser.expect_line(':')?;
 
-    let name = parser.next_token(64)?;
-    parser.expect(':')?;
+    let word = parser.next_token_line(32)?;
+    let delim = parser.peek_delim();
 
-    parser.expect_whitespace()?;
-    let word = parser.next_token(32)?;
-
-    let ty = match word {
-        "range" => {
-            parser.expect_whitespace()?;
-
-            let min = parser.next_token(32)?;
-
-            parser.expect('.')?;
-            parser.expect('.')?;
-
-            let max = parser.next_token(32)?;
-
-            TypeDef {
-                name,
-                kind: TypeKind::Range,
-                args: vec![min, max],
-                descs: Vec::new(),
-            }
-        }
-
-        "enum" => {
-            parser.expect_whitespace()?;
-            parser.expect('[')?;
-
-            let mut values = Vec::new();
-            let mut descs = Vec::new();
-
-            loop {
-                parser.expect_whitespace()?;
-
-                values.push(parser.expect_string()?);
-
-                // An optional second string is the value description:
-                // `enum ["jpeg" "JPEG image", "png" "PNG image"]`.
-                let next = parser.peek_char()?;
-                if next == '\'' || next == '"' {
-                    descs.push(Some(parser.expect_string()?));
-                } else {
-                    descs.push(None);
+    let ty = if word.is_empty() && matches!(delim, Some('"') | Some('\'')) {
+        parse_regex_type(parser, name)?
+    } else {
+        match word {
+            "range" => {
+                let min = parser.next_token_line(32)?;
+                if min.is_empty() {
+                    return parser
+                        .fail_with_help("expected a range minimum", "use `range <min>..<max>`");
+                }
+                parser.expect_line('.')?;
+                parser.expect_line('.')?;
+                let max = parser.next_token_line(32)?;
+                if max.is_empty() {
+                    return parser
+                        .fail_with_help("expected a range maximum", "use `range <min>..<max>`");
                 }
 
-                let char = parser.get_char()?;
+                TypeDef {
+                    name,
+                    kind: TypeKind::Range,
+                    args: vec![min, max],
+                    descs: Vec::new(),
+                    element: None,
+                }
+            }
 
-                match char {
-                    ',' => (),
-                    ']' => break,
-                    ' ' => parser.expect(',')?,
-                    _ => {
-                        return parser.fail_with_help(
-                            format!("expected `,` or `]`, found `{char}`"),
-                            "separate enum values with commas",
-                        );
+            "enum" => {
+                parser.expect_line('[')?;
+
+                let mut values = Vec::new();
+                let mut descs = Vec::new();
+
+                loop {
+                    parser.expect_whitespace()?;
+
+                    values.push(parser.expect_string()?);
+
+                    // An optional second string is the value description:
+                    // `enum ["jpeg" "JPEG image", "png" "PNG image"]`.
+                    let next = parser.peek_char()?;
+                    if next == '\'' || next == '"' {
+                        descs.push(Some(parser.expect_string()?));
+                    } else {
+                        descs.push(None);
+                    }
+
+                    let char = parser.get_char()?;
+
+                    match char {
+                        ',' => (),
+                        ']' => break,
+                        ' ' => parser.expect(',')?,
+                        _ => {
+                            return parser.fail_with_help(
+                                format!("expected `,` or `]`, found `{char}`"),
+                                "separate enum values with commas",
+                            );
+                        }
                     }
                 }
+
+                TypeDef {
+                    name,
+                    kind: TypeKind::Enum,
+                    args: values,
+                    descs,
+                    element: None,
+                }
             }
 
-            TypeDef {
-                name,
-                kind: TypeKind::Enum,
-                args: values,
-                descs,
+            "regex" => parse_regex_type(parser, name)?,
+
+            "list" => {
+                let element_word = parser.next_token_line(64)?;
+
+                if element_word.is_empty() {
+                    return parser.fail_with_help(
+                        "expected a type after `list`",
+                        "use `def <name>: list <type>`",
+                    );
+                }
+
+                let element = match map_value_type(element_word) {
+                    Ok(ValueType::Flag) => {
+                        return parser.fail_with_help(
+                            "`list` cannot wrap `flag`",
+                            "flags take no value; use a value type like `str` or `int`",
+                        );
+                    }
+                    Ok(value_type) => value_type,
+                    Err(_) => {
+                        let Some(id) = known_types.get(element_word) else {
+                            return parser.fail_with_help(
+                                format!("unknown type `{element_word}`"),
+                                format!("define it with `def {element_word}: ...` before use"),
+                            );
+                        };
+                        if types
+                            .get(id)
+                            .is_some_and(|type_def| type_def.kind == TypeKind::List)
+                        {
+                            return parser.fail_with_help(
+                                format!("`list` cannot wrap list type `{element_word}`"),
+                                "list types cannot be nested",
+                            );
+                        }
+                        ValueType::Custom(*id)
+                    }
+                };
+
+                TypeDef {
+                    name,
+                    kind: TypeKind::List,
+                    args: Vec::new(),
+                    descs: Vec::new(),
+                    element: Some(element),
+                }
             }
-        }
 
-        _ => {
-            let regex = parser.expect_string()?;
+            "" => {
+                return parser
+                    .fail_with_help("expected a type definition", "use `def <name>: <type>`");
+            }
 
-            parser.expect_whitespace()?;
-            parser.expect('-')?;
-            parser.expect('>')?;
-            parser.expect_whitespace()?;
-
-            let transform = parser.expect_string()?;
-
-            TypeDef {
-                name,
-                kind: TypeKind::Regex,
-                args: vec![regex, transform],
-                descs: Vec::new(),
+            _ => {
+                return parser.fail_with_help(
+                    format!("unknown type kind `{word}`"),
+                    "expected one of: enum, range, regex, list",
+                );
             }
         }
     };
 
     Ok((name, ty))
+}
+
+fn parse_regex_type<'a>(parser: &'a Parser, name: &'a str) -> Result<TypeDef<'a>, Box<dyn Error>> {
+    let regex = parser.expect_string_line()?;
+    parser.expect_line('-')?;
+    parser.expect_line('>')?;
+    let transform = parser.expect_string_line()?;
+
+    Ok(TypeDef {
+        name,
+        kind: TypeKind::Regex,
+        args: vec![regex, transform],
+        descs: Vec::new(),
+        element: None,
+    })
 }
 
 fn map_value_type(raw: &str) -> Result<ValueType, String> {
@@ -1376,6 +1545,26 @@ mod tests {
             assert_eq!(errors.len(), 1);
             assert!(errors[0].message.contains("value-taking arguments"));
         });
+    }
+
+    #[test]
+    fn rejects_empty_spare_args_var() {
+        let spec = r#"{
+            meta { name: "demo" spare_args_var: "" }
+        }"#;
+
+        let pool = StringPool::new(1024);
+        let reader =
+            BufReader::new(Box::new(Cursor::new(spec.as_bytes().to_vec())) as Box<dyn Read>);
+        let parser = Parser::new(reader, &pool).unwrap();
+        let error = Command::new(None).parse(&parser).unwrap_err();
+        let message = error.to_string();
+
+        assert!(
+            message.contains("`spare_args_var` cannot be empty"),
+            "{message}"
+        );
+        assert!(message.contains("help: "), "{message}");
     }
 
     #[test]
@@ -1588,6 +1777,78 @@ mod tests {
         with_parsed(spec, |command| {
             let param = command.options.get("ENABLE_VERBOSE").unwrap();
             assert_eq!(param.desc, Some("Verbose"));
+        });
+    }
+
+    fn parse_error(spec: &str) -> String {
+        let pool = StringPool::new(1024);
+        let reader =
+            BufReader::new(Box::new(Cursor::new(spec.as_bytes().to_vec())) as Box<dyn Read>);
+        let parser = Parser::new(reader, &pool).unwrap();
+        Command::new(None).parse(&parser).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn rejects_list_default() {
+        let spec = r#"{
+            meta { name: "demo" }
+            def tags: list str
+            let t/tag :tags "x" => TAGS "Tags"
+        }"#;
+
+        assert!(parse_error(spec).contains("list types take no default"));
+    }
+
+    #[test]
+    fn rejects_list_of_flag() {
+        let spec = r#"{
+            meta { name: "demo" }
+            def flags: list flag
+        }"#;
+
+        assert!(parse_error(spec).contains("`list` cannot wrap `flag`"));
+    }
+
+    #[test]
+    fn rejects_nested_list() {
+        let spec = r#"{
+            meta { name: "demo" }
+            def tags: list str
+            def more: list tags
+        }"#;
+
+        assert!(parse_error(spec).contains("`list` cannot wrap list type `tags`"));
+    }
+
+    #[test]
+    fn rejects_list_in_switch_arg() {
+        let spec = r#"{
+            meta { name: "demo" }
+            def tags: list str
+            let switch "mode" => MODE {
+                a/add :tags "Add"
+            }
+        }"#;
+
+        assert!(parse_error(spec).contains("list types are not allowed in switch arguments"));
+    }
+
+    #[test]
+    fn parses_list_type() {
+        let spec = r#"{
+            meta { name: "demo" }
+            def coord: "(-?\d+)x(-?\d+)" -> "({1}, {2})"
+            def coords: list coord
+        }"#;
+
+        with_parsed(spec, |command| {
+            let coords = command
+                .types
+                .values()
+                .find(|type_def| type_def.name == "coords")
+                .unwrap();
+            assert_eq!(coords.kind, TypeKind::List);
+            assert!(matches!(coords.element, Some(ValueType::Custom(_))));
         });
     }
 }

@@ -161,10 +161,6 @@ impl<'a> Parser<'a> {
         self
     }
 
-    pub fn stage_clear(&self) {
-        *self.token.borrow_mut() = None;
-    }
-
     pub fn take_delim(&self) -> Option<char> {
         let delim = (*self.delim.borrow_mut()).take();
         if let Some(delim) = delim {
@@ -178,18 +174,27 @@ impl<'a> Parser<'a> {
         *self.delim.borrow()
     }
 
-    pub fn stage_token(&self, max_size: usize) -> Result<&'a str, Box<dyn std::error::Error>> {
-        let tok = self.next_token_with(max_size, true)?;
-        *self.token.borrow_mut() = Some(tok);
-
-        Ok(tok)
-    }
-
     pub fn get_char(&self) -> Result<char, Box<dyn Error>> {
         let mut reader = self.reader.borrow_mut();
         let (_, _, position) = skip_whitespace(&mut reader)?;
 
         self.last_position.set(position);
+
+        let ch = reader.fill_str().chars().next().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected end of file")
+        })?;
+        reader.consume(ch.len_utf8());
+
+        Ok(ch)
+    }
+
+    /// Like [`Parser::get_char`], but skips only horizontal whitespace so a
+    /// newline or comment is returned as the next character.
+    pub fn get_char_line(&self) -> Result<char, Box<dyn Error>> {
+        let mut reader = self.reader.borrow_mut();
+        skip_spaces(&mut reader)?;
+
+        self.last_position.set(reader.position());
 
         let ch = reader.fill_str().chars().next().ok_or_else(|| {
             io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected end of file")
@@ -209,6 +214,15 @@ impl<'a> Parser<'a> {
 
     pub fn next_token(&self, max_size: usize) -> Result<&'a str, Box<dyn std::error::Error>> {
         self.next_token_with(max_size, false)
+    }
+
+    /// Read a token, skipping only horizontal whitespace (spaces and tabs).
+    /// Newlines, comments, and `}` are left in place as delimiters so callers
+    /// can stop at the end of the current line.
+    pub fn next_token_line(&self, max_size: usize) -> Result<&'a str, Box<dyn std::error::Error>> {
+        let buf = &mut [0u8; 512];
+        let tok = self.next_token_line_ephemeral(buf, max_size, false)?;
+        Ok(self.pool.push(tok))
     }
 
     /// Like [`Parser::next_token`], for names that become shell/Python variables
@@ -442,6 +456,53 @@ impl<'a> Parser<'a> {
         Ok(word)
     }
 
+    fn next_token_line_ephemeral<'r>(
+        &self,
+        buf: &'r mut [u8],
+        max_size: usize,
+        allow_hyphen: bool,
+    ) -> Result<&'r str, Box<dyn std::error::Error>>
+    where
+        'a: 'r,
+    {
+        if let Some(tok) = self.token.borrow_mut().take() {
+            return Ok(tok);
+        }
+        let mut reader = self.reader.borrow_mut();
+        skip_spaces(&mut reader)?;
+        let text = reader.fill_str();
+        if text.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected end of file while parsing the schema",
+            )
+            .into());
+        }
+        let mut len = 0;
+        let mut byte = None;
+        for ch in text.chars() {
+            if !is_token_char(ch, allow_hyphen) {
+                byte = Some(ch);
+                break;
+            }
+            let ch_len = ch.len_utf8();
+            if len + ch_len > max_size {
+                let position = reader.position();
+                return Err(self.error_at_help(
+                    position,
+                    format!("word exceeds {max_size} bytes"),
+                    Some("shorten the token or split it".to_string()),
+                ));
+            }
+            len += ch_len;
+        }
+        buf[..len].copy_from_slice(&text.as_bytes()[..len]);
+        let word = str::from_utf8(&buf[..len])?;
+        reader.consume(len);
+        *self.delim.borrow_mut() = byte;
+        Ok(word)
+    }
+
     pub fn expect(&self, target: char) -> Result<(), Box<dyn Error>> {
         let char = self.get_char()?;
 
@@ -451,6 +512,22 @@ impl<'a> Parser<'a> {
             Err(self.error_at_help(
                 self.last_position.get(),
                 format!("expected '{}', found '{}'", target, char),
+                Some(expect_help(target).to_string()),
+            ))
+        }
+    }
+
+    /// Like [`Parser::expect`], but skips only horizontal whitespace so a
+    /// newline or comment is reported instead of being skipped.
+    pub fn expect_line(&self, target: char) -> Result<(), Box<dyn Error>> {
+        let char = self.get_char_line()?;
+
+        if char == target {
+            Ok(())
+        } else {
+            Err(self.error_at_help(
+                self.last_position.get(),
+                format!("expected '{}', found {}", target, describe_found(char)),
                 Some(expect_help(target).to_string()),
             ))
         }
@@ -490,6 +567,27 @@ impl<'a> Parser<'a> {
                 return Err(self.error_at_help(
                     position,
                     format!("expected a quoted string, found '{quote}'"),
+                    Some("wrap the value in single or double quotes".to_string()),
+                ));
+            }
+        };
+
+        result.map_err(|error| self.error_at_help(position, error.message, Some(error.help)))
+    }
+
+    /// Like [`Parser::expect_string`], but skips only horizontal whitespace so
+    /// a newline or comment is reported instead of being skipped.
+    pub fn expect_string_line(&self) -> Result<&'a str, Box<dyn Error>> {
+        let quote = self.get_char_line()?;
+        let position = self.last_position.get();
+
+        let result = match quote {
+            '\'' => parse_lit(&mut self.reader.borrow_mut(), self.pool),
+            '"' => parse_unesc(&mut self.reader.borrow_mut(), self.pool),
+            _ => {
+                return Err(self.error_at_help(
+                    position,
+                    format!("expected a quoted string, found {}", describe_found(quote)),
                     Some("wrap the value in single or double quotes".to_string()),
                 ));
             }
@@ -576,11 +674,6 @@ impl<'a> Parser<'a> {
         *self.token.borrow_mut() = Some(token);
     }
 
-    /// Return an error at the current position.
-    pub fn fail<T>(&self, message: impl Into<String>) -> Result<T, Box<dyn Error>> {
-        Err(self.error(message))
-    }
-
     /// Return an error at the current position with a hint.
     pub fn fail_with_help<T>(
         &self,
@@ -601,6 +694,13 @@ impl<'a> Parser<'a> {
 
 fn is_token_char(ch: char, allow_hyphen: bool) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_' || (allow_hyphen && ch == '-') || !ch.is_ascii()
+}
+
+fn describe_found(ch: char) -> String {
+    match ch {
+        '\n' | '\r' | '#' => "end of line".to_string(),
+        _ => format!("'{ch}'"),
+    }
 }
 
 fn expect_help(target: char) -> &'static str {
@@ -668,6 +768,31 @@ fn skip_whitespace(reader: &mut Source) -> io::Result<(&[u8], usize, (usize, usi
         let position = reader.position();
         return Ok((reader.fill_buf()?, skipped, position));
     }
+}
+
+/// Skip only horizontal whitespace (spaces and tabs), leaving newlines and
+/// comments for the caller to handle.
+fn skip_spaces(reader: &mut Source) -> io::Result<usize> {
+    let mut skipped = 0;
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok(skipped);
+        }
+        let buffer_len = buffer.len();
+        let ws = buffer
+            .iter()
+            .position(|&b| b != b' ' && b != b'\t')
+            .unwrap_or(buffer_len);
+        if ws > 0 {
+            reader.consume(ws);
+            skipped += ws;
+        }
+        if ws < buffer_len {
+            break;
+        }
+    }
+    Ok(skipped)
 }
 
 fn comment_end(buffer: &[u8]) -> usize {

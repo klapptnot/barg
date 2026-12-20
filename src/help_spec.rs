@@ -64,6 +64,8 @@ pub struct OptionSpec {
     /// engine returns nothing when a value is expected (the fixed `barg.sh`
     /// behavior); future schema features can add new variants here.
     pub value_completion: ValueCompletion,
+    /// Whether this option is a list type and may be repeated.
+    pub list: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +167,10 @@ impl HelpSpec {
             .iter()
             .map(|param| {
                 let (type_name, value_completion) = type_name_and_completion(&types, param.r#type);
+                let list = matches!(param.r#type, Some(ValueType::Custom(id))
+                    if types
+                        .get(&id)
+                        .is_some_and(|type_def| type_def.kind == TypeKind::List));
                 OptionSpec {
                     short: param.short,
                     long: param.long.map(str::to_string),
@@ -173,6 +179,7 @@ impl HelpSpec {
                     default: param.def.map(str::to_string),
                     desc: param.desc.map(str::to_string),
                     value_completion,
+                    list,
                 }
             })
             .collect();
@@ -333,6 +340,7 @@ impl HelpSpec {
             encoder.opt_string(option.default.as_deref());
             encoder.opt_string(option.desc.as_deref());
             encoder.value_completion(&option.value_completion);
+            encoder.bool(option.list);
         }
 
         encoder.u32(self.switches.len() as u32);
@@ -433,6 +441,7 @@ impl HelpSpec {
                 default: decoder.opt_string()?,
                 desc: decoder.opt_string()?,
                 value_completion: decoder.value_completion()?,
+                list: decoder.bool()?,
             });
         }
 
@@ -482,6 +491,15 @@ fn type_name_and_completion(
     types: &HashMap<TypeId, TypeDef<'_>>,
     value_type: Option<ValueType>,
 ) -> (String, ValueCompletion) {
+    if let Some(ValueType::Custom(id)) = value_type
+        && let Some(type_def) = types.get(&id)
+        && type_def.kind == TypeKind::List
+    {
+        let element = type_def.element.unwrap_or(ValueType::Str);
+        let (element_name, completion) = type_name_and_completion(types, Some(element));
+        return (format!("[{element_name}]"), completion);
+    }
+
     let type_name = match value_type {
         Some(ValueType::Custom(id)) => types
             .get(&id)
@@ -807,12 +825,31 @@ mod tests {
                 default: None,
                 desc: None,
                 value_completion: ValueCompletion::Pids,
+                list: false,
             }],
             ..Default::default()
         };
 
         let decoded = HelpSpec::decode(&spec.encode()).unwrap();
         assert_eq!(decoded, spec);
+    }
+
+    #[test]
+    fn round_trips_list_option() {
+        let spec = r#"{
+            meta { name: "demo" }
+            def color: enum ["red", "green"]
+            def colors: list color
+            let C/colors :colors => COLORS "Colors"
+        }"#;
+
+        with_parsed(spec, |command| {
+            let original = HelpSpec::from_command(command);
+            assert!(original.options[0].list);
+            assert_eq!(original.options[0].type_name, "[color]");
+            let decoded = HelpSpec::decode(&original.encode()).unwrap();
+            assert_eq!(original, decoded);
+        });
     }
 
     #[test]

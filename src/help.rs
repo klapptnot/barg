@@ -119,15 +119,6 @@ pub struct HelpConfig {
     pub color: bool,
 }
 
-impl HelpConfig {
-    pub fn new(program: impl Into<String>) -> Self {
-        Self {
-            program: program.into(),
-            color: true,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HelpError {
     UnknownCommand(String),
@@ -316,6 +307,7 @@ pub fn render_help(
                 default: None,
                 desc: Some(help.text.clone()),
                 value_completion: ValueCompletion::None,
+                list: false,
             };
 
             render_option(&mut out, &option, &palette, false, width);

@@ -94,24 +94,18 @@ impl RenderConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
     Error,
-    Warning,
-    Note,
 }
 
 impl Severity {
     fn label(self) -> &'static str {
         match self {
             Self::Error => "ERROR",
-            Self::Warning => "WARNING",
-            Self::Note => "NOTE",
         }
     }
 
     fn placeholder(self) -> &'static str {
         match self {
             Self::Error => "{err}",
-            Self::Warning => "{any}",
-            Self::Note => "{acc}",
         }
     }
 }
@@ -147,24 +141,8 @@ impl Diagnostic {
         }
     }
 
-    pub fn warning(
-        program: impl Into<String>,
-        kind: impl Into<String>,
-        message: impl Into<String>,
-    ) -> Self {
-        Self {
-            severity: Severity::Warning,
-            ..Self::error(program, kind, message)
-        }
-    }
-
     pub fn with_help(mut self, help: impl Into<String>) -> Self {
         self.help = Some(help.into());
-        self
-    }
-
-    pub fn with_note(mut self, note: impl Into<String>) -> Self {
-        self.note = Some(note.into());
         self
     }
 
@@ -494,6 +472,13 @@ pub fn runtime_error_from_hydrate(
             tip: None,
             usage: None,
             hint: None,
+        },
+        HydrateError::Shape { message } => RuntimeError {
+            message: message.clone(),
+            detail: None,
+            tip: None,
+            usage: Some(usage_line(spec, program, path)),
+            hint: help_hint(spec, &command_path),
         },
     }
 }

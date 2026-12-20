@@ -32,7 +32,7 @@ the full description, behavior, command-line forms, and examples.
 
 - **`shape`** — [details](#shape)
   ```barg
-  # shape: <type>... [*<type> | <type>!]
+  # shape: <type>... [*<type>]
   shape: int *str
   ```
 
@@ -102,7 +102,7 @@ Types and meta keys are listed in [types](#types) and [meta keys](#meta-keys).
 | `show_defaults` | bool | `false` | Show option defaults in help and completions. The root value also applies to descendants. |
 | `subcommand_required` | bool | `false` | Require a subcommand. |
 | `epilog` / `examples` | string | none | Footer text. Supports color placeholders (see [meta keys](#meta-keys)). |
-| `spare_args_var` | string | none | Variable name for leftover positional arguments. |
+| `spare_args_var` | string | none | Variable name for leftover positional arguments. Must not be empty. |
 
 Example:
 
@@ -147,13 +147,15 @@ Forms:
 - `shape: *<type>` — variadic only.
 - `shape: <type> *<type>` — fixed arguments followed by a variadic tail.
 - `shape: <type> <type> *<type>` — multiple fixed arguments plus a variadic tail.
-- `shape: <type>!` — fixed-only (no variadic tail).
-- `shape: <type> <type>!` — multiple fixed-only arguments.
+- `shape: <type>` — fixed-only (no variadic tail).
+- `shape: <type> <type>` — multiple fixed-only arguments.
 
 Behavior:
 
 - Types may be built-in or custom. Enum types provide positional value
   completion.
+- A shape ends at the end of the line; fixed-only shapes need no trailing
+  marker.
 - Shape does not bind variables. Leftover positional arguments are collected
   by `spare_args_var`.
 
@@ -168,19 +170,35 @@ shape: int *str
 `def <name>: <type-def>` defines a custom type. Custom types are scoped and
 cascade to descendants; define a type before using it.
 
+Type definitions are line-based: `list <type>`, `range <min>..<max>`, and
+`"<pattern>" -> "<template>"` must fit on the `def` line. For `enum`, the
+opening `[` must be on the same line, while the values and closing `]` may
+span multiple lines.
+
 | Type | Syntax | Validation | Completion |
 | --- | --- | --- | --- |
 | enum | `enum ["value" "desc", ...]` | value must be in the list | values, with optional descriptions |
 | range | `range <min>..<max>` | integer in the inclusive range | none |
-| regex | `"<pattern>" -> "<template>"` | full-string match; transforms with `{0}`, `{1}`, ... | none |
+| regex | `[regex] "<pattern>" -> "<template>"` | full-string match; transforms with `{0}`, `{1}`, ... | none |
+| list | `list <type>` | each element must match `<type>` | element completions |
+
+`list <type>` defines a repeatable option type. `<type>` may be a scalar type
+(`str`, `int`, `num`, `pid`), an enum/range/regex def, or any defined type that
+is not a list. `flag` cannot be wrapped in a list, and list types cannot be
+nested. List types are only valid for `let`/`set` options, not switch arguments
+or positional shapes.
 
 Example:
 
 ```barg
 def size: "(\d+)x(\d+)" -> "({1}, {2})"
+def coord: regex "(-?\d+)x(-?\d+)" -> "({1}, {2})"
 def format: enum ["jpeg" "JPEG image", "png" "PNG image", "webp"]
 def quality: range 70..100
+def coords: list size
 ```
+
+The `regex` keyword is optional; a bare quoted pattern is also accepted.
 
 ## let
 
@@ -201,9 +219,13 @@ Behavior:
 
 - Non-flag options require a quoted default string; it may be empty (`""`).
 - Flags have no default and are `false` unless passed.
+- List-typed options take no default: a default is a schema error
+  (`list types take no default`).
 - Values: `--long value`, `--long=value`, `-s value`, `-s=value`. Values
   starting with `-` need the `=` form.
 - The output variable receives the value, or `true` / `false` for flags.
+- A list-typed option may be repeated; each occurrence appends one validated
+  value. When absent, it yields an empty list.
 
 Example:
 
@@ -211,6 +233,8 @@ Example:
 let o/output :str "./dist" => OUT "Output directory"
 let j/jobs :int "4" => JOBS "Maximum parallel build jobs"
 let v/verbose :flag => VERBOSE "Enable verbose logging"
+def coords: list size
+let c/coords :coords => COORDINATES "Coordinates to send"
 ```
 
 ## set
@@ -227,12 +251,16 @@ Behavior:
 - `set ... :flag` is an error: a required flag makes no sense.
 - Missing a required option is a runtime error.
 - Flag forms and value parsing are the same as `let`.
+- A list-typed `set` requires at least one value; each occurrence appends one
+  validated element.
 
 Example:
 
 ```barg
 set N/name :str => NAME "Build name"
 set t/token :str => TOKEN "Authentication token"
+def coords: list size
+set c/coords :coords => COORDINATES "Coordinates to send"
 ```
 
 ## switch
@@ -458,6 +486,7 @@ epilog: "{acc}Examples{r}:\n  {cmd}forge{r} build --release"
 - `BARG_COMMAND` is always emitted as an array of the command path.
 - `spare_args_var` emits `<VAR>_COUNT` always and `<VAR>` (array) when
   non-empty.
+- List-typed options emit an array; an absent `let` list emits an empty array.
 - Flags emit `true` / `false`.
 - Switch groups emit the flag name and/or value as described in
   [switch](#switch).
